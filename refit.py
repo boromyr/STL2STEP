@@ -1950,6 +1950,87 @@ def mesh_precheck(P, T, name: str = "mesh"):
     return P2, T2, c1
 
 
+def _seam_components(shape):
+    """
+    Faces of a sewn shell -> connected components that never cross a
+    NON-MANIFOLD SEAM.
+
+    An edge shared by exactly two faces is a legitimate interior edge: the two
+    faces are neighbours on one body, so they are joined. An edge shared by
+    three or more faces is a seam - two bodies touching along it - and joining
+    across it welds them into ONE shell that is neither one closed body nor
+    two: BRepCheck answers NotConnected, and no repair pass can undo it
+    because the topology, not the geometry, is wrong.
+
+    Runs on the B-Rep after sewing, not on the triangle indices: the builder
+    stitches by position, so index-level connectivity (duplicated vertices,
+    loose triangles) says nothing about the shell it produced.
+    """
+    faces = explore(shape, TopAbs_FACE)
+    pos = {hash(f): i for i, f in enumerate(faces)}
+    parent = list(range(len(faces)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(i, j):
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[rj] = ri
+
+    m = edge_face_map(shape)
+    for k in range(1, _size(m) + 1):
+        lst = m.FindFromIndex(k)
+        if _size(lst) != 2:
+            continue  # a free edge is a hole; a seam is a 3+ way junction: cut
+        i = pos.get(hash(td_Face(lst.First())))
+        j = pos.get(hash(td_Face(lst.Last())))
+        if i is not None and j is not None:
+            union(i, j)
+
+    groups = {}
+    for i in range(len(faces)):
+        groups.setdefault(find(i), []).append(faces[i])
+    return list(groups.values())
+
+
+def split_at_seams(shape):
+    """
+    One shell with non-manifold seams -> compound of solids, one per body.
+    Anything else is left exactly as it is (a plain solid is returned as is,
+    a shell without seams goes through make_solid_from_faces as before).
+    """
+    if count_sub(shape, TopAbs_SOLID) > 1 or count_sub(shape, TopAbs_FACE) == 0:
+        return shape
+    groups = _seam_components(shape)
+    if len(groups) <= 1:
+        return make_solid_from_faces(shape)
+    m = edge_face_map(shape)
+    seams = sum(1 for k in range(1, _size(m) + 1) if _size(m.FindFromIndex(k)) > 2)
+    if seams:
+        Log.warn(
+            f"Non-manifold seams: {len(groups)} bodies share {seams:,} edge(s) with 3+ faces. "
+            "Converted as separate solids in one compound - welded into a single "
+            "shell they would fail BRepCheck (NotConnected)."
+        )
+    else:
+        Log.info(f"{len(groups)} disjoint bodies in one mesh: kept as separate solids.")
+    b = BRep_Builder()
+    comp = TopoDS_Compound()
+    b.MakeCompound(comp)
+    for g in sorted(groups, key=len, reverse=True):
+        bc = BRep_Builder()
+        sub = TopoDS_Compound()
+        bc.MakeCompound(sub)
+        for f in g:
+            bc.Add(sub, f)
+        b.Add(comp, make_solid_from_faces(sub))
+    return comp
+
+
 def read_stl(path: str):
     """Binary or ASCII STL -> solid of triangular faces with SHARED edges."""
     t0 = time.perf_counter()
@@ -1986,7 +2067,7 @@ def read_stl(path: str):
     mk = _BRepBuilderAPI.BRepBuilderAPI_MakeShapeOnMesh(tri)
     mk.Build()
     sh = mk.Shape()
-    sol = make_solid_from_faces(sh)
+    sol = split_at_seams(sh)
     st = shape_stats(sol)
     Log.ok(f"STL read in {time.perf_counter() - t0:.2f}s -> {os.path.basename(path)}  ({tri.NbTriangles():,} triangles · {tri.NbNodes():,} vertices)")
     fe = count_free_edges(sol)
