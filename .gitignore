@@ -5,6 +5,7 @@
 
 # logs, reports, scratch text
 *.txt
+!requirements.txt
 *.log
 
 # python
@@ -13,6 +14,7 @@ __pycache__/
 
 # local backups
 .bak/
+refit.py.orig
 
 # viewer uploads
 viewer_uploads/

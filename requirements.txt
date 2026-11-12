@@ -1,0 +1,6 @@
+# Runtime deps for Refit (refit.py). Versions are the ones the test suite was
+# last verified against; OCP 7.x and 8.x both work (see docs/technical.md).
+cadquery-ocp>=7.8
+numpy
+scipy
+pymeshlab
