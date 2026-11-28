@@ -1464,6 +1464,10 @@ except ValueError:
     TOL_FACTOR = 1.0
 
 
+# --arc-tol default, as a multiple of the fit tolerance (see the Arcs phase)
+ARC_TOL_FACTOR = 2.0
+
+
 def size_tol(diag: float) -> float:
     """
     The vertex-surface tolerance the size alone gives: 1e-5 of the diagonal,
@@ -1532,10 +1536,66 @@ def analyze_mesh(P, T, eps: Optional[float] = None) -> Optional[dict]:
     off = np.abs(np.einsum("ij,ij->i", P[opp[b]] - P[key[a, 0]], N[fa]))[smooth]
     w = (ar[fa] + ar[fb])[smooth]
     info["flat"] = float(w[off <= 2.0 * eps].sum() / max(float(w.sum()), 1e-300))
+    info["rough"] = _flattest_quarter(off, w)
+    # ⚠️ THE NOISE OF A PART OF THE MESH (matrix of 28/11/2026). The
+    # flattest quarter is a clean quarter as soon as a quarter of the part
+    # is clean: test10 with noise on half of it read rough 0 and got the
+    # size's tolerance (382 faces, 110/142 CAD faces 1:1; 3x gives 245 and
+    # 127). A zone - a box a fifth of the diagonal wide - is noisy when its
+    # facets have almost no exactly flat neighbor (under 5% of its area: a
+    # CAD mesh's zones have 0.7% of their area so on test13 and 0 on the
+    # other 18 parts, a noisy one 60-100%). With at least 15% of the area in
+    # such zones the roughness is read there only.
+    sm_idx = np.nonzero(smooth)[0]
+    zf = _noisy_zones(P, T, ar, fa[sm_idx], fb[sm_idx], off <= 2.0 * eps, diag)
+    if zf is not None:
+        noisy, frac = zf
+        info["noisy"] = frac
+        if frac >= NOISY_ZONE_MIN:
+            sel = noisy[fa[sm_idx]] & noisy[fb[sm_idx]]
+            if sel.any():
+                info["rough"] = _flattest_quarter(off[sel], w[sel])
+    return info
+
+
+# share of the area in noisy zones above which the roughness is read in them
+NOISY_ZONE_MIN = 0.15
+
+
+def _flattest_quarter(off, w) -> float:
+    """off at a quarter of the weight w, from the smallest."""
     oo = np.argsort(off)
     cw = np.cumsum(w[oo])
-    info["rough"] = float(off[oo][min(int(np.searchsorted(cw, 0.25 * cw[-1])), len(off) - 1)])
-    return info
+    return float(off[oo][min(int(np.searchsorted(cw, 0.25 * cw[-1])), len(off) - 1)])
+
+
+def _noisy_zones(P, T, ar, fa, fb, exact, diag):
+    """
+    Per facet, whether its zone is noisy: under 5% of the area within a
+    tenth of the diagonal has an exactly flat smooth neighbor (fa, fb the
+    smooth pairs, exact which of them are within 2 eps). Summed on a grid
+    of 1/40 of the diagonal and box-filtered 9 cells wide. Returns (mask,
+    share of the area) or None.
+    """
+    try:
+        from scipy.ndimage import uniform_filter
+    except Exception:
+        return None
+    C = P[T].mean(axis=1)
+    h = 0.1 * diag / 4.0
+    G = np.floor((C - C.min(axis=0)) / h).astype(np.int64)
+    dims = tuple(int(x) for x in G.max(axis=0) + 1)
+    fl = np.zeros(len(T))
+    np.add.at(fl, fa[exact], ar[fa[exact]])
+    np.add.at(fl, fb[exact], ar[fb[exact]])
+    fl = np.minimum(fl, ar)
+    A = np.zeros(dims)
+    F = np.zeros(dims)
+    np.add.at(A, tuple(G.T), ar)
+    np.add.at(F, tuple(G.T), fl)
+    share = (uniform_filter(F, size=9, mode="constant") / np.maximum(uniform_filter(A, size=9, mode="constant"), 1e-300))[tuple(G.T)]
+    noisy = share < 0.05
+    return noisy, float(ar[noisy].sum() / max(float(ar.sum()), 1e-300))
 
 
 def mesh_tolerance(info: dict) -> Tuple[float, str]:
@@ -1977,7 +2037,7 @@ def read_stl(path: str):
         i_["tol"], i_["tol_from"] = t_, why_
         Log.info(
             f"Mesh: diagonal {i_['diag']:.1f} mm · median side {i_['edge']:.3g} mm · coordinates exact to {i_['eps']:.1e} mm · "
-            f"flat {100.0 * i_['flat']:.0f}% of the smooth area · roughness {i_['rough']:.1e} mm -> automatic tolerance {t_:.1e} mm (from its {why_}"
+            f"flat {100.0 * i_['flat']:.0f}% of the smooth area · " + (f"noisy zones {100.0 * i_['noisy']:.0f}% · " if i_.get("noisy", 0.0) >= 0.005 else "") + f"roughness {i_['rough']:.1e} mm -> automatic tolerance {t_:.1e} mm (from its {why_}"
             + (f": {TOL_FACTOR:.2g} times the size's" if abs(TOL_FACTOR - 1.0) > 1e-9 else "") + ")"
         )
     os.environ["REFIT_TOL_FACTOR"] = repr(TOL_FACTOR)
@@ -2073,8 +2133,11 @@ def write_step(shape, path: str, schema: str = "AP214IS", src: Optional[str] = N
     w.Transfer(shape, STEPControl_AsIs)
     _name_step_model(w, path, src)
     if w.Write(path) != IFSelect_RetDone:
+        # ⚠️ NOT A WARNING: write_step_checked reads the file back, and a file
+        # that wasn't replaced (read-only, locked, disk full) is the previous
+        # conversion - checked and reported as this one
         Log.error(f"STEP write failed: {path}")
-        return
+        sys.exit(3)
     Log.ok(f"Saved: {path}  ({os.path.getsize(path) / 1024:,.0f} KB)")
 
 
@@ -8727,7 +8790,7 @@ def largest_component(faces_idx, adj) -> List[int]:
     return best
 
 
-def sag_points(topo: Topo, faces: List[int], dense: bool = False) -> np.ndarray:
+def sag_points(topo: Topo, faces: List[int], dense: bool = False, long: bool = False) -> np.ndarray:
     """
     INTERIOR points of the facets: centroids and side midpoints.
 
@@ -8740,6 +8803,8 @@ def sag_points(topo: Topo, faces: List[int], dense: bool = False) -> np.ndarray:
     side's midpoint and the point halfway to each vertex too (only the
     swept bands ask: elsewhere these points weigh in averages - the type
     reviews - and on test14 the extra ones left 290 more faces planar).
+    With long, a long thin facet gives a grid along it too
+    (_long_facet_points): the CHECK of a B-spline fit, not its data.
     """
     pts = []
     for i in faces:
@@ -8756,6 +8821,8 @@ def sag_points(topo: Topo, faces: List[int], dense: bool = False) -> np.ndarray:
         if dense and len(V) > 4:
             pts.extend(0.5 * (V[1:-1] + V[2:]))
             pts.extend(0.5 * (V + c))
+        if long and len(V) <= 4:
+            pts.extend(_long_facet_points(V))
     return np.array(pts) if pts else np.zeros((0, 3))
 
 
@@ -8917,7 +8984,8 @@ def region_sag(prim: "Prim", topo: Topo, faces: List[int]) -> float:
     in the way of better ones (1,136 again).
     """
     pts = []
-    src = getattr(topo, "pverts", topo.verts) if prim.kind == FREE else topo.verts
+    free = prim.kind == FREE
+    src = getattr(topo, "pverts", topo.verts) if free else topo.verts
     for i in faces:
         V = src[i]
         if len(V) < 3:
@@ -8928,9 +8996,45 @@ def region_sag(prim: "Prim", topo: Topo, faces: List[int]) -> float:
         pts.append(0.5 * (V[0] + V[2]))
         if len(V) > 3:
             pts.append(0.5 * (V[-1] + V[0]))
+        if free and len(V) <= 4:
+            pts.extend(_long_facet_points(V))
     if not pts:
         return 0.0
     return float(np.abs(prim.dist(np.array(pts))).max())
+
+
+def _long_facet_points(V: np.ndarray, nmax: int = 8) -> List[np.ndarray]:
+    """
+    A grid inside a LONG, THIN facet (triangle or quad), as fine as the
+    facet is long against its height on the longest side; none for a
+    compact one. (Against the shortest side a flat triangle - two long
+    sides and a third as long as both, a vertex on a chord - read compact.)
+
+    ⚠️ A B-SPLINE WAVES BETWEEN THE FOUR POINTS. test10 with noise on half
+    of it (2e-3): a fillet tessellated in 4.8 x 0.26 mm strips, its
+    vertices only at the strips' two ends, took a 10x20-pole B-spline that
+    held the vertices to 2.1e-3 and the centroids and side midpoints to
+    1.2e-2 - and stood 0.30 mm off the mesh between them, over half of its
+    51 mm2. Along the strip the points are 1/n of it apart.
+    """
+    tris = [V] if len(V) == 3 else [V[[0, 1, 2]], V[[0, 2, 3]]]
+    out = []
+    for W in tris:
+        L = np.linalg.norm(W - np.roll(W, 1, axis=0), axis=1)
+        if float(L.min()) <= 1e-12:
+            continue
+        L2 = float(L.max()) ** 2
+        a2 = float(np.linalg.norm(np.cross(W[1] - W[0], W[2] - W[0])))
+        n = min(nmax, int(math.ceil(L2 / max(a2, 1e-12 * L2) - 1e-9)))
+        if n < 3:
+            continue
+        for a_ in range(n + 1):
+            for b_ in range(n + 1 - a_):
+                c_ = n - a_ - b_
+                if max(a_, b_, c_) == n:
+                    continue
+                out.append((a_ * W[0] + b_ * W[1] + c_ * W[2]) / n)
+    return out
 
 
 def _arc_coverage(prim: "Prim", topo: Topo, faces: List[int]) -> float:
@@ -12190,11 +12294,11 @@ class Segmenter:
                     N2 = np.vstack([np.tile(topo.norms[i], (len(topo.verts[i]), 1)) for i in faces2])
                     sag2 = max([region_sag(regions[q].prim, topo, list(regions[q].faces)) for q in dentro2] + [region_sag(frags[q].prim, topo, list(frags[q].faces)) for q in dentro_f])
                     chk2 = sag_points(topo, faces2)
-                    pr = fit_free(P2, N2, self.tol_fit, check=chk2, check_tol=2.0 * sag2 + 2.0 * self.tol_fit, soft=chk2)
+                    pr = fit_free(P2, N2, self.tol_fit, check=sag_points(topo, faces2, long=True), check_tol=2.0 * sag2 + 2.0 * self.tol_fit, soft=chk2)
                     if pr is not None:
                         faces, dentro, sag_old = faces2, dentro2, sag2
             if pr is None:
-                pr = fit_free(P, N, self.tol_fit, check=chk, check_tol=2.0 * sag_old + 2.0 * self.tol_fit, soft=chk)
+                pr = fit_free(P, N, self.tol_fit, check=sag_points(topo, faces, long=True), check_tol=2.0 * sag_old + 2.0 * self.tol_fit, soft=chk)
             if pr is None:
                 Log.debug(f"  free-form section at {np.round(np.mean([topo.cents[i] for i in m], axis=0), 2)}: no B-spline holds on its {len(faces)} facets ({len(dentro)} regions, {len(dentro_f)} fragments)")
                 subs = self._width_split(m) if may_split else []
@@ -12259,7 +12363,7 @@ class Segmenter:
             P = np.vstack([topo.verts[i] for i in G])
             N = np.vstack([np.tile(topo.norms[i], (len(topo.verts[i]), 1)) for i in G])
             chk = sag_points(topo, G)
-            pr = fit_free(P, N, self.tol_fit, check=chk, check_tol=2.0 * sag_ref + 2.0 * self.tol_fit, soft=chk)
+            pr = fit_free(P, N, self.tol_fit, check=sag_points(topo, G, long=True), check_tol=2.0 * sag_ref + 2.0 * self.tol_fit, soft=chk)
             if pr is None:
                 # (the corners between the rounds: filled at the very end, on
                 # what nothing else takes - see _fill_late)
@@ -15449,7 +15553,7 @@ class Segmenter:
             P = np.vstack([topo.verts[i] for i in union])
             N = np.vstack([np.tile(topo.norms[i], (len(topo.verts[i]), 1)) for i in union])
             chk = sag_points(topo, union)
-            p2 = fit_free(P, N, self.tol_fit, check=chk, check_tol=check_tol, soft=chk)
+            p2 = fit_free(P, N, self.tol_fit, check=sag_points(topo, union, long=True), check_tol=check_tol, soft=chk)
             if p2 is None:
                 break
             pr, fs = p2, set(union)
@@ -18506,7 +18610,7 @@ class Engine:
         try:
             P = np.vstack([topo.verts[i] for i in rf])
             N = np.vstack([np.tile(topo.norms[i], (len(topo.verts[i]), 1)) for i in rf])
-            chk = sag_points(topo, rf)
+            chk = sag_points(topo, rf, long=True)
             ctol = max(1.25 * float(np.abs(old.dist(chk)).max()), 2.0 * self.tol_fit)
             # (or what the patch was held to when it was made, if that is
             # more: it is what the facets it replaced sag - test12's wall,
@@ -18534,7 +18638,7 @@ class Engine:
         # wall of 403 facets: None at every weight); as weak data like the
         # rest of the facets' points they just keep it from swinging.
         Q = bnd if bnd_chk is None else bnd_chk
-        soft_ = rim_points(topo, rf, chk)
+        soft_ = rim_points(topo, rf, sag_points(topo, rf))
         for w in (0.0, 0.15, 0.3, 0.6):
             pr = fit_free(P, N, self.tol_fit, check=chk, check_tol=(ctol0 if w == 0.0 else ctol), soft=soft_, bnd=bnd, bnd_w=w, pull=(w == 0.0), edge=(Q if w == 0.0 else None), edge_tol=(0.9 * tol_cap - 1e-7) / 1.2)
             if pr is None:
@@ -22406,7 +22510,7 @@ def parse_args(argv=None):
         type=float,
         default=None,
         help="how far a polyline's vertices can be from the circle for it to "
-        "become an arc (mm). Default: --tol, and failing that 1e-5 x diagonal",
+        "become an arc (mm). Default: 2 x --tol, and failing that 2 x the automatic tolerance",
     )
     g.add_argument(
         "--min-faces",
@@ -22726,7 +22830,11 @@ def _convert_all(shape, args, seq, before, stem, only_a, first_a: List, keep: bo
         Log.banner("Arcs · the polylines that used to be CAD curves")
         _V = Topo(shape).vpos
         _diag = float(np.linalg.norm(_V.max(axis=0) - _V.min(axis=0))) if len(_V) else 1.0
-        _tolA = args.arc_tol if args.arc_tol and args.arc_tol > 0 else (
+        # ⚠️ TWICE THE FIT TOLERANCE (matrix of 28/11/2026, 18 meshes, -j 1):
+        # 2x turns +174 polylines into arcs (-98 B-spline edges) with the
+        # same faces, deviation and CAD comparison; 1x leaves them broken,
+        # 3x starts to move the output (test16 max deviation +38%)
+        _tolA = args.arc_tol if args.arc_tol and args.arc_tol > 0 else ARC_TOL_FACTOR * (
             args.tol if args.tol and args.tol > 0 else auto_tol(_diag))
         # ⚠️ AGAIN, while it finds something: a chain is judged with its
         # neighbors as they are, and once theirs have become curves it can

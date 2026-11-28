@@ -1039,11 +1039,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _foreign(self):
+        """A request that isn't from the viewer's own page. The server only
+        listens on 127.0.0.1, but any web page open in a browser can still send
+        it requests: a POST from another site carries that site's Origin, and a
+        site that rebinds its own name to 127.0.0.1 (DNS rebinding) its own Host.
+        Without this check such a page could upload a file and run refit.py with
+        --log pointing anywhere on the disk, or read any .txt / .stl / .step."""
+        port = self.server.server_address[1]
+        hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
+        if self.headers.get("Host") not in hosts:
+            return True
+        origin = self.headers.get("Origin")
+        return origin is not None and origin not in tuple("http://" + h for h in hosts)
+
     def _json_body(self):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}")
 
     def do_GET(self):
+        if self._foreign():
+            return self._send(403, {"error": "requests only from the viewer's own page"})
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
@@ -1111,6 +1127,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(500, {"error": f"{type(ex).__name__}: {ex}"})
 
     def do_POST(self):
+        if self._foreign():
+            return self._send(403, {"error": "requests only from the viewer's own page"})
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:

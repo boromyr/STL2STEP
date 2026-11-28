@@ -809,7 +809,7 @@ dropped before writing: the reader made a wire of its own out of one, and a 0.33
     `--from FIRST.step` starts from a conversion already made (steps 2-3 only, half the time). In the viewer: **With contours** beside
     Report, or **Refine with contours** under the Convert button once a conversion is shown.
   - other scripts (`align.py`, `cadfit.py`, `cadinfo.py`, `extra.py`, `icp.py`, `leak.py`,
-    `mancanti.py`, `rbrep.py`, `segnali.py`, `strips.py`, `vstrips.py`) — analysis and debug tools
+    `mancanti.py`, `mkmix.py`, `rbrep.py`, `segnali.py`) — analysis and debug tools
     used during development.
 - [`test/`](../test) — `test0.stl` … `test18.stl`, the test meshes (`test0` the simplest). `test0`, `test4`, `test10`,
   `test12`, `test13` and `test14` come with the CAD file they were exported from

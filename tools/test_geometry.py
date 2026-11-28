@@ -74,5 +74,48 @@ class LoadHints(unittest.TestCase):
         self.assertIsNone(h[1].surface)     # (a broken surface: dropped, the group kept)
 
 
+def plane_mesh(noisy_from=None, noise=0.01, n=41, size=40.0):
+    """A flat n x n grid of shared vertices, z noise (fixed seed) where x >= noisy_from."""
+    x, y = np.meshgrid(np.linspace(0.0, size, n), np.linspace(0.0, size, n), indexing="ij")
+    P = np.column_stack([x.ravel(), y.ravel(), np.zeros(n * n)])
+    if noisy_from is not None:
+        m = P[:, 0] >= noisy_from
+        P[m, 2] = np.random.default_rng(12345).uniform(-noise, noise, int(m.sum()))
+    i = np.arange(n - 1)[:, None] * n + np.arange(n - 1)[None, :]
+    a, b, c, d = i.ravel(), i.ravel() + n, i.ravel() + n + 1, i.ravel() + 1
+    return P, np.vstack([np.column_stack([a, b, c]), np.column_stack([a, c, d])])
+
+
+class AnalyzeMesh(unittest.TestCase):
+    def test_clean_plane(self):
+        info = R.analyze_mesh(*plane_mesh())
+        self.assertEqual(info["rough"], 0.0)
+        self.assertEqual(info.get("noisy", 0.0), 0.0)
+
+    def test_noise_on_half_is_read_there(self):
+        # (half clean: the flattest quarter alone would read 0 - test10_m5's case)
+        info = R.analyze_mesh(*plane_mesh(noisy_from=20.0))
+        self.assertGreaterEqual(info["noisy"], R.NOISY_ZONE_MIN)
+        self.assertLess(info["noisy"], 0.75)
+        self.assertGreater(info["rough"], 1e-3)
+
+    def test_little_noise_left_out(self):
+        info = R.analyze_mesh(*plane_mesh(noisy_from=37.0))
+        self.assertLess(info.get("noisy", 0.0), R.NOISY_ZONE_MIN)
+        self.assertEqual(info["rough"], 0.0)
+
+
+class LongFacetPoints(unittest.TestCase):
+    def test_flat_triangle_gets_a_grid(self):
+        # sides 10, 5, 5.01: a vertex on a chord, compact against its SHORTEST side
+        h = math.sqrt(5.01 ** 2 - 25.0)
+        V = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, h, 0.0]])
+        self.assertEqual(len(R._long_facet_points(V)), 42)   # n = nmax = 8: 45 grid points less the 3 vertices
+
+    def test_compact_triangle_none(self):
+        V = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, math.sqrt(3.0) / 2.0, 0.0]])
+        self.assertEqual(len(R._long_facet_points(V)), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
