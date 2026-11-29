@@ -1126,6 +1126,80 @@ def face_area_exact(face, eps: float = 1e-9) -> float:
     return abs(float(g.Mass()))
 
 
+# ⚠️ ...BUT NOT ON EVERY FACE. With an eps the integral walks every edge
+# across the surface's spans: test15's thread flanks, B-splines of 213
+# spans inside 1,684 and 1,632 polyline edges, take 36-45 s each, whatever
+# the eps (1e-6 to 1e-9) - 943 s of the first arcs pass, 118 -> 640 s. Its
+# other faces, up to 383 edges x 13 spans, take 0.6 s at most. Past this
+# cost only the change is measured (face_area_change_exact).
+EXACT_AREA_MAX_COST = 20000  # edges x spans
+
+
+def face_area_exact_cost(face) -> int:
+    """What face_area_exact costs, in edges x the surface's spans (the
+    B-spline's knot spans along its longer direction, 1 for any other)."""
+    ad = BRepAdaptor_Surface(td_Face(face), True)
+    spans = max(ad.NbUKnots(), ad.NbVKnots()) - 1 if ad.GetType() == _GeomAbs.GeomAbs_BSplineSurface else 1
+    return count_sub(face, TopAbs_EDGE) * max(1, spans)
+
+
+def face_area_change_exact(F_old, F_new, eps: float = 1e-9) -> Optional[float]:
+    """
+    area(F_new) - area(F_old) for two faces on one surface, integrated with
+    an eps over the edges that differ alone (both read FORWARD, where a
+    valid face's area is positive). None if an edge has no pcurve on that
+    surface.
+    The area is a sum over the edges (Green's theorem): the edges both faces
+    share cancel, and what is left is the loop the swapped edges make (the
+    chain one way, its curve back), integrated inside its own UV bounds -
+    0.3-19 s on test15's thread flanks, and the same as the two whole faces
+    to 4e-3 (crescents of 0.1-1.4). ⚠️ NOT EVERYWHERE THE SAME: where the
+    new edge's ends miss its neighbors' by a vertex tolerance in UV, the
+    whole face's integral counts that gap across the whole face, and this
+    loop only across itself - on short chains a tenth of it (test15 faces
+    18, 40, 45: 1.3e-3 against 1.5e-2). Hence only past EXACT_AREA_MAX_COST.
+    """
+    loc = TopLoc_Location()
+    srf = BRep_Tool.Surface_s(F_old, loc)
+    fo, fn = F_old.Oriented(TopAbs_FORWARD), F_new.Oriented(TopAbs_FORWARD)
+
+    def edges(F):
+        out: Dict[int, list] = {}
+        ex = TopExp_Explorer(F, TopAbs_EDGE)
+        while ex.More():
+            e = ex.Current()
+            out.setdefault(hash(e), []).append(e)
+            ex.Next()
+        return out
+
+    eo, en = edges(fo), edges(fn)
+
+    def only(a, b):  # the edges of a that b lacks (IsSame: orientation ignored)
+        return [e for h, lst in a.items() for e in lst if not any(e.IsSame(x) for x in b.get(h, ()))]
+
+    loop = only(en, eo) + [e.Reversed() for e in only(eo, en)]
+    if not loop:
+        return 0.0
+    Fc = TopoDS_Face()
+    bb = BRep_Builder()
+    bb.MakeFace(Fc, srf, loc, float(bt_Tolerance(F_old)))
+    w = TopoDS_Wire()
+    bb.MakeWire(w)
+    for e in loop:
+        bb.Add(w, e)
+    bb.Add(Fc, w)
+    cos_ = _st(BRep_Tool, "CurveOnSurface")
+    for e in loop:
+        try:
+            if cos_(td_Edge(e), Fc, 0.0, 0.0) is None:
+                return None
+        except Exception:
+            return None
+    g = GProp_GProps()
+    gp_Surface(Fc, g, eps)
+    return float(g.Mass())
+
+
 _VOL_MEMO: list = []  # [(shape, volume)], most recent last
 
 
@@ -6518,7 +6592,10 @@ def fillet_spline(ball: RollingBall, dom, tol: float, corr: Optional[FilletCorre
             poles = np.einsum("ia,abk,jb->ijk", np.linalg.pinv(_bs_basis(us, ku, nu)), Q, Pv)
             err = float(np.linalg.norm(np.einsum("ia,abk,jb->ijk", _bs_basis(um, ku, nu), poles, Mv) - Qm, axis=2).max())
             if err <= tol:
-                return SplineSurf(poles, ku, kv)
+                # (local: up to 128 poles along the spine, and every
+                # projection onto it evaluated all of them - the long
+                # facets' checks of 28/11/2026 made test13's phase C 49 -> 80 s)
+                return SplineSurf(poles, ku, kv, local=True)
     return None
 
 
@@ -20835,8 +20912,15 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
                 a_new = face_area(F_new) if ok_f else 0.0
                 a_old = topo.areas[fi]
                 if ok_f and abs(a_new - a_old) > crescent:
-                    # (the default integral's own error, not the arc's: both measured again exactly)
-                    a_old, a_new = face_area_exact(topo.faces[fi]), face_area_exact(F_new)
+                    # (the default integral's own error, not the arc's: both
+                    # measured again exactly - or, on a face too dear for
+                    # that, the change alone: see EXACT_AREA_MAX_COST)
+                    if face_area_exact_cost(topo.faces[fi]) <= EXACT_AREA_MAX_COST:
+                        a_old, a_new = face_area_exact(topo.faces[fi]), face_area_exact(F_new)
+                    else:
+                        d_ex = face_area_change_exact(topo.faces[fi], F_new)
+                        if d_ex is not None:
+                            a_new = a_old + d_ex
                 if not ok_f or abs(a_new - a_old) > crescent or a_new < 0.5 * a_old:
                     if Log.level <= 10:
                         Log.debug(f"  arc: {where}: face {fi} " + (f"area {a_old:.4f} -> {a_new:.4f} (crescent {crescent:.1e})" if ok_f else "invalid: " + ", ".join(check_detail(F_new, 3))))
