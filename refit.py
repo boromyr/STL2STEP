@@ -17486,8 +17486,15 @@ class Engine:
             # missed the round's rows, and the wall stayed 72 planar strips.
             # On what's left the simplest surface is fitted again, the facets
             # it doesn't hold let go, and again: the wall is a cylinder.
-            if len(good) >= max(3, self.min_faces_hint) and dev > self.tol_fit:
-                q_, good_ = self._rescue_axial(R, ix, good, cap)
+            # ⚠️ AND WHEN ALMOST NO FACET IS A CHORD OF IT: test18's short band
+            # of an r 16 cylinder (303 degrees, 169 strips, on it within 4e-6)
+            # took two faces more from a neighbouring hint and came out of the
+            # seeds an r 16.28 sphere through its two rings: every strip sags
+            # 0.29 below it, none was left to fit on, and the band stayed 171
+            # planar faces. Then the cylinder is looked for on all of them.
+            low = len(good) < max(3, self.min_faces_hint)
+            if (low or dev > self.tol_fit) and len(ix) >= max(3, self.min_faces_hint):
+                q_, good_ = self._rescue_axial(R, ix, [j for j, i in enumerate(ix) if i >= 0] if low else good, cap)
                 if q_ is not None:
                     Log.debug(f"  {R.label()} sags {R.sag:.1e} and misses {dev:.1e}: {q_.label()} on {len(good_)} of its {len(ix)} facets instead")
                     R2_ = describe_region(q_, self.topo, [ix[j] for j in good_])
@@ -17559,6 +17566,33 @@ class Engine:
             if ok5:
                 ok, why = ok5, why5
                 R.note += " · contour left polygonal (the mesher refused it)"
+        # ⚠️ SIXTH STRATEGY: A REGION IN PIECES IS ITS LARGEST PIECE. test9's
+        # tube of 25 facets lost one to the cylinder rescued beside it and fell
+        # in two parts: one face with two outer wires apart is invalid
+        # (InvalidImbricationOfWires), and all 25 stayed planes. The largest
+        # connected part is tried on its own, the rest left tessellated.
+        if not ok and not strict_hole and ("Imbrication" in why or "Unorientable" in why):
+            ix_ = [self.topo.face_index(f) for f in R.fobjs]
+            if all(i >= 0 for i in ix_):
+                comps_ = sorted(_face_groups(set(ix_), self.topo.adj), key=lambda g: (-len(g), min(g)))
+                if len(comps_) > 1 and len(comps_[0]) >= max(3, self.min_faces_hint):
+                    was_ = (R.faces, R.fobjs, getattr(R, "left_fobjs", None), R.sag, R.left_out)
+                    keep_ = [j for j, i in enumerate(ix_) if i in comps_[0]]
+                    ks_ = set(keep_)
+                    R.left_fobjs = list(was_[2] or []) + [R.fobjs[j] for j in range(len(ix_)) if j not in ks_]
+                    R.faces = [R.faces[j] for j in keep_]
+                    R.fobjs = [R.fobjs[j] for j in keep_]
+                    R.sag = region_sag(R.prim, self.topo, [ix_[j] for j in keep_])
+                    R.left_out = f"{len(ix_) - len(keep_)} facets apart from the rest left out"
+                    ok6, why6 = self._safe(R, strict_hole)
+                    if ok6:
+                        ok, why = ok6, why6
+                    else:
+                        R.faces, R.fobjs, R.sag, R.left_out = was_[0], was_[1], was_[3], was_[4]
+                        if was_[2] is None:
+                            del R.left_fobjs
+                        else:
+                            R.left_fobjs = was_[2]
         if self.verbose:
             mt1 = max_tolerance(self.shape)
             if mt1 > max(mt0 * 1.5, self.max_edge_tol):
@@ -22815,7 +22849,7 @@ def _contours_pass(shape, results, after_a, args, seq, before, stem, out_path, f
         _ct.R.Log.no_color, _ct.R.Log.level = Log.no_color, Log.level
         # (its own copy of this file - `refit`, not __main__ - fresh globals, as in a process of its own)
         hs = _ct.Contours.from_file(args.input).hints(_ct.R.read_input(out_path)[0])
-    except Exception as ex:  # (the first conversion is saved: a failure here costs only the second)
+    except (Exception, SystemExit) as ex:  # (the first conversion is saved: a failure here costs only the second; read_input exits)
         Log.warn(f"contours.py failed ({type(ex).__name__}: {ex}): the conversion stays")
         return shape, results, after_a
     if not hs:

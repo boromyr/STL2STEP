@@ -1123,7 +1123,7 @@ class Handler(BaseHTTPRequestHandler):
                 out = resolve(q["output"]) if q.get("output") else None
                 return self._send(200, hints_state(inp, out))
             return self._send(404, {"error": "not found"})
-        except Exception as ex:  # noqa: BLE001
+        except (Exception, SystemExit) as ex:  # noqa: BLE001  (refit.read_input exits on a bad file)
             return self._send(500, {"error": f"{type(ex).__name__}: {ex}"})
 
     def do_POST(self):
@@ -1207,7 +1207,7 @@ class Handler(BaseHTTPRequestHandler):
                 write_hints(inp, d)
                 return self._send(200, hints_state(inp, out))
             return self._send(404, {"error": "not found"})
-        except Exception as ex:  # noqa: BLE001
+        except (Exception, SystemExit) as ex:  # noqa: BLE001  (refit.read_input exits on a bad file)
             return self._send(500, {"error": f"{type(ex).__name__}: {ex}"})
 
 

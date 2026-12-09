@@ -16,19 +16,23 @@ most) to the next contour; then the weak ones join, an edge where nothing change
 alike triangles on both sides: Mesh.tess) is dropped, and the network is pruned of its loose ends
 (creases stay). The triangles between the kept edges are grouped into faces; a face of one or two
 triangles and under a quarter of its neighbour's area joins the neighbour it shares the flattest
-side with. Last, faces next to each other that are one plane, or one cylinder or cone, together
+side with. Last, faces next to each other that are one plane, one cylinder or cone, or one torus or sphere, together
 (every vertex within 5 microns of the surface fitted to both) become one: the exporter's vertices lie
 on the CAD's surfaces, whatever its slivers between them do. And the other way round: a face no plane,
 cylinder or cone fits is split where one grown from its triangles stops, if every part then fits one
 (a cylinder and the narrow plane tangent to it, two tangent cylinders), or fits and the rest is
 free-form with the triangles changing across the border (a narrow round at a B-spline wall's corner;
 cylinders and cones refined by least squares on the vertices); or where single mesh edges from
-border to border, the triangles changing across, cut off a piece that fits one. What is left are the mesh's
+border to border, the triangles changing across, cut off a piece that fits one; tori and spheres join
+again about the faces the splits changed. Then the border rows go to the neighbour whose surface holds
+them, a strip of facets on its neighbours' surfaces goes to them, needles and crumbs join a neighbour,
+and two free-form faces parted along a staircase across the triangles become one; a single triangle
+poking out of a regular border goes across. What is left are the mesh's
 contours: the lines where the exporter's tessellation says one CAD face ends and another begins - also
 between tangent faces, where no angle shows it.
-Measured (--cad, 18/11/2026), CAD faces whole by area / CAD edges' length caught / false contours:
-test4 97/98%/3 mm, test0 97/98%/16 mm, test10 97/99%/10 mm, test13 91/84%/79 mm, test12 87/88%/0.95 m,
-test14 89/90%/3.2 m (the version before: 28-35% whole, 47-92% caught, 6.4 and 19.8 m false on 12 and 14).
+Measured (08/12/2026, against the true CAD aligned by ICP), CAD faces whole by area / CAD edges' length caught /
+false contours: test4 97/98%/4 mm, test0 99/98%/6 mm, test10 98/99%/2 mm, test13 97/87%/61 mm, test12 91/88%/0.68 m,
+test14 91/90%/2.8 m (the version before 18/11/2026: 28-35% whole, 47-92% caught, 6.4 and 19.8 m false on 12 and 14).
 Every threshold was tried on all six: what helped four and hurt test12/14 was left out.
 
   python tools/contours.py MESH.stl                       the network and its faces
@@ -88,11 +92,14 @@ FLAT = 0.05                     # degrees: under this two triangles are one plan
 DSIZE, DSIZE_ANG = 2.0, 0.5     # triangles 2^DSIZE times bigger across the edge, turning by DSIZE_ANG degrees at least
 STEP_K, STEP_MIN = 0.7, 0.1     # an edge turning, for its width, less than STEP_K x the next edge across the strip (itself STEP_MIN degrees at least)
 PAR, PAR_LEN = 0.94, 0.5        # the edge across the strip: within 20 degrees of this one, and no shorter than half of it (or longer than twice)
+TESS_WEAK, TESS_WEAK_ANG = 5.0, 1.0 # weak too: the triangles change this much across (Mesh.tess), turning degrees least
 CREASE_ALIKE = 0.45             # a weak crease (over 10 degrees): neither side's next edge across turns within 45% of as much
 WIDE = 3.0                      # one side's flat patch (4+ triangles) this many times wider than the other's, from the edge
 WIDE3 = 4.0                     # ... for a patch of just 3 triangles (3: a strip of test13's hole parted it, 76% -> 90% whole)
 PLANE2_RATIO, PLANE2_ANG = 5.0, 1.0  # ... of 2 triangles (a quad): this much wider, and turning this many degrees
+PLANE2_FAR, PLANE2_FAR_ANG = 50.0, 0.3  # ... or this much wider, turning this many
 FF_ANG, FF_ALIKE = 2.0, 0.6     # two flat patches turning this much, neither side's next edge across within 60% of it
+FF_OFF = 4.0                    # ... or their vertices off any one cylinder or cone by this x FIT_TOL
 GAP_EDGES, GAP_TURN = 1, 0.5    # a loose end goes on over this many unmarked mesh edges at most, each within 60 degrees of the last
                                 # (2: 0.7 m more false contours on the six measured, nothing more caught; 0: test13's rounds lost)
 GAP_COST = 4.0                  # an unmarked edge costs this many times a weak one of its length
@@ -102,6 +109,7 @@ ABSORB_TRIS, ABSORB_FRAC = 3, 0.25  # a face of fewer triangles joins its neighb
 FIT_TOL = 5e-3                  # mm: two faces next to each other are one surface if all their vertices are this close to it
 PLANE_NANG = 0.1                # ... a plane: and each face's mean normal within this many degrees of the plane's
 AXIAL_TRIS = 4                  # ... a cylinder or cone: and each face of this many triangles at least
+ROUND_PASSES = 4                # merge_fitted(): tori and spheres again while faces join, this many times at most
 GROW_ANG, GROW_OFF = 10.0, 0.05  # grow_axial(): a neighbour's triangles turn from the surface by this many degrees at
                                 #   most - all but this share of its area
 SMALL_TOL, SMALL_FOLD, SMALL_VERTS = 1e-3, 5.0, 8   # ... small faces together on one cylinder or cone: mm, degrees, vertices
@@ -113,14 +121,63 @@ CHORD_TESS, CHORD_NEAR, CHORD_TRIS = 3.0, 2.0, 4  # split_chords: tess across a 
 SPLIT_TRY = 1                   # ... grown parts tried, biggest first (2: 19 faces more whole, 85 mm more false; 4: 25, 192 mm)
 FREE_TESS, FREE_TOL = 1.0, 1e-3  # ... or, the rest fitting nothing (free-form), the part this closely - and the triangles changing
                                 # across its border (Mesh.tess, mean by length) this much at least
+TAKE_TESS = 0.5                 # grow_axial(): a free-form neighbour's part on the surface joins it if the triangles change
+                                #   this much across (test13's rolling-ball blends on their cylinders: 0.4-0.7)
+TAKE_ANG = 5.0                  # ... or if the rest of the neighbour turns away this many degrees across
+TAKE_GROW, TAKE_EXACT, TAKE_TURN = 2.0, 1e-4, 4.0  # ... a part this many times the face's triangles: the union within
+                                #   TAKE_EXACT (mm), unless the rest turns away TAKE_TURN degrees at least
 SPLIT_TRIVIAL, SPLIT_NEAR = 6, 2.0  # ... not if every part has this many vertices or fewer (two strips: three rulings, a
                                 # cylinder through any) and the whole face is on one cylinder or cone within this x FIT_TOL
+FAR_PATCH_ALIKE = 0.05          # Mesh._far_patch: the edge across a polygon's side turns, and the sides are, this alike
+CHORD_RULINGS, CHORD_RULE_DEG = 5, 0.5  # _chord_axial: its corners on this many rulings at least (degrees apart)
+SETTLE_CORE, SETTLE_OFF, SETTLE_PASSES, SETTLE_KEEP = 4, 2.0, 4, 0.8  # settle_borders: core triangles, off its own
+                                # surface (x tol), rows moved at most, share of the area a surface on all the face holds
+SETTLE_NEAR, SETTLE_FLOOR = 10.0, 1e-4  # ... or this many times nearer the neighbour's surface than its own, if off
+                                # its own by this much (mm): a tangent border
+SETTLE_ON, SETTLE_ON_FLOOR = 10.0, 1e-5  # ... and on the neighbour's surface as its own face is: within this many times
+                                # that face's fit, or this much (mm)
+STRIP_TURN = 90                 # ... a strip of facets: as its neighbour's facets turn, this percentile
+SETTLE_WORST = 0.5              # ... a needle only if off its own by this share of its own face's fit at least
+NEEDLE_TRIS, NEEDLE_EL = 2, 300.0  # ... a face of this many triangles this elongated (longest side / width) is a needle
+ISLAND_SHARE = 0.9              # ... that goes to the face holding this share of its border, or to the one whose surface
+                                #   holds it if wider than tol (test14's true faces of one triangle: elongation 100-120)
+CRUMB_ANALYTIC = 0.34          # ... unless more than this share of its sides borders an analytic face
+COPY_AREA, COPY_SPREAD = 0.02, 0.03  # merge_copies(): two free-form faces as large as one elsewhere, as spread (inertia)
+COPY_TOL, COPY_IN = 1e-2, 0.95  # ... and moved onto it, this share of either's vertices within this of the other's triangles
+CRUMB_OWN = 4                   # ... nor if it fits a plane, cylinder or cone itself, of this many triangles
+CRUMB_SAME, CRUMB_SIZE = 1.1, 1.5  # ... unless it turns from the free-form face by this x the face's own turns beside it,
+                                #   its triangles as large within this ratio (then it is a piece of the face's facets)
+CRUMB_TRIS = 8                  # absorb_crumbs(): a face of fewer triangles joins its free-form neighbour
+ENCLOSED_SHARE, ENCLOSED_AREA, ENCLOSED_ANG = 0.5, 1e-2, 1.0  # absorb_enclosed(): a face with this share of its border on
+                                #   one face, this fraction of its area at most, turning less (degrees, mean by length)
+ENCLOSED_FREE, ENCLOSED_EXACT, ENCLOSED_TRIS = 0.1, 1e-3, 50  # ... or this fraction, if on no surface within this
+                                #   (mm) and of this many triangles at most
+STAIR_TURN, STAIR_SHARE = 20.0, 0.3  # merge_stairs(): border vertices turning this many degrees, each the other way
+                                #   from the next, on this share of the border (0.2: test12 -1 face whole; 0.15: test14
+                                #   -0.3% area whole)
+TOOTH_SPIKE, TOOTH_REG, TOOTH_SLACK = 60.0, 20.0, 5.0  # smooth_teeth(): a border folding back this many degrees round
+                                #   a tooth, turning at most TOOTH_REG beside it and within TOOTH_SLACK of that without it
+TOOTH_CORNER, TOOTH_TANGENT, TOOTH_EDGE = (30.0, 120.0), 0.5, 5.0  # ... a corner tooth's kink (degrees), its bends to
+                                #   its own face and the one it goes to (at most), to the third (at least)
+ROUND_MIN = 6                   # split_fitted leak(): a seed's patch of this many triangles at least
+LEAK_TRIS, LEAK_SEEDS, LEAK_RINGS = 300, 24, 4  # ... on a face of this many triangles, from this many seeds, rings around
+LEAK_TRIS_MIN, LEAK_SHARE = 100, 0.3  # ... the torus or sphere this many triangles, its border inside the face this share at most
+LEAK_SHARE_TESS = 0.7           # ... or this share if the triangles change along it (Mesh.tess, mean by length,
+                                #   FREE_TESS at least)
+CHORD_ON, CHORD_STEP = 0.5, 12.0  # grow_axial: a polygon's facets cut by another face (_chord_axial): share on, degrees
+SPLIT_BIG, SPLIT_LOOSE_TESS = 100, 2.0  # ... a free-form rest's part within tol (not FREE_TOL) if this many triangles, the tess across x this
+SPLIT_SEED_PER = 10             # ... and on a face of over this x SPLIT_SEEDS triangles, as many more seeds by area
 SPLIT_PART = 0.05              # ... the grown part between this fraction of the face's area and 1 minus it
+EXTRUDE_ANG, EXTRUDE_SHARE, EXTRUDE_AXIS, CARVE_MAX, CARVE_TRIS, CARVE_FACE, CARVE_APART, CARVE_RATIO, CARVE_FREE = 0.3, 0.8, 1.0, 12, 2, 2000, 0.02, 30.0, 0.5  # ... an extrusion (this share of the area's
+                                #   normals this many degrees at most off one plane): its rest carved into this many parts at
+                                #   most, each fitting its own surface swept along the same direction (degrees), but for
+                                #   one free-form part of at most CARVE_FREE of the area
 HINT_COVER = 0.95               # hints(): a conversion's face holding this share of ours leaves it alone
 HINT_FRAG, HINT_LOOSE = 15, 0.03  # ... a free-form / torus / sphere face only if cut into this many (mm: torus, sphere)
 HINT_TRIS = 6
 HINT_AXIAL = 3.0                # ... a cylinder or cone within this x FIT_TOL before a torus or sphere within HINT_LOOSE
 HINT_EXACT = 1e-3               # ... less the conversion's cylinders, cones, tori its facets' vertices lie on within this (mm)
+HINT_SPLINE = 1e-5              # ... a face in a B-spline of the conversion: a cylinder or cone its 7+ vertices lie on within this (mm)
 HINT_DEV = 2.0                  # refit's "max_dev": edge tolerance ceilings the hint's surface may stand off vertices and facets
 
 
@@ -147,7 +204,9 @@ class Mesh:
         L = np.linalg.norm(e, axis=2)
         area = 0.5 * np.linalg.norm(np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0]), axis=1)
         self.area = area
+        self.cent = V.mean(axis=1)
         lmax = L.max(axis=1)
+        self.lmax = lmax
         j = L.argmax(axis=1)
         self.size = np.median(L, axis=1)
         self.elong = lmax / np.maximum(2.0 * area / np.maximum(lmax, 1e-12), 1e-12)
@@ -200,8 +259,9 @@ class Mesh:
         for k in range(len(a)):
             self.t_edges[int(a[k])].append(k); self.t_edges[int(b[k])].append(k)
         self.by_verts = {(min(int(u), int(v)), max(int(u), int(v))): k for k, (u, v) in enumerate(self.ev)}
-        (self.far_a, self.fcurv_a), (self.far_b, self.fcurv_b) = self._far(0), self._far(1)
+        (self.far_a, self.fcurv_a, fca), (self.far_b, self.fcurv_b, fcb) = self._far(0), self._far(1)
         self._patches()
+        self._far_patch(fca, fcb)
 
     def _patches(self):
         """
@@ -252,6 +312,7 @@ class Mesh:
         """
         out = np.full(len(self.ef), -1.0)
         cur = np.zeros(len(self.ef))
+        idx = np.full(len(self.ef), -1)
         ang, ev, ef, opp = self.ang, self.ev, self.ef, self.opp
         for k in range(len(ef)):
             t = int(ef[k, side])
@@ -270,8 +331,42 @@ class Mesh:
                     continue
                 par = abs(float(self.edir[c] @ self.edir[k]))
                 if par > best and PAR_LEN <= self.len[c] / max(self.len[k], 1e-300) <= 1.0 / PAR_LEN:
-                    best = par; out[k] = ang[c]; cur[k] = self.curv[c]
-        return out, cur
+                    best = par; out[k] = ang[c]; cur[k] = self.curv[c]; idx[k] = c
+        return out, cur, idx
+
+    def _far_patch(self, fca, fcb):
+        """
+        Where the edge across the strip found by _far lies inside the strip's own flat patch (a diagonal: the strip cut
+        into slivers), the patch's border edge most parallel to this one instead - where the surface turns next. test17's
+        knob, an OpenSCAD 47-gon: each side one quad cut into 3-8 slivers fanning to where the flutes cut it, the edge
+        across read 0 degrees, the sides apart at 7.7 - every side a face of its own.
+        """
+        for side, fc, far, fcurv in ((0, fca, self.far_a, self.fcurv_a), (1, fcb, self.far_b, self.fcurv_b)):
+            ks = np.nonzero((fc >= 0) & ~self.flat & (self.pn[:, side] >= 2))[0]
+            ks = ks[self.flat[fc[ks]]]
+            if not len(ks):
+                continue
+            pat = self.patch[self.ef[ks, side]]
+            border = defaultdict(list)          # patch -> its edges that turn
+            for k in np.nonzero(~self.flat)[0]:
+                for s_ in (0, 1):
+                    if self.pn[k, s_] >= 2:
+                        border[int(self.patch[self.ef[k, s_]])].append(int(k))
+            for p in np.unique(pat):
+                kk = ks[pat == p]
+                bb = np.array(border[int(p)])
+                cs = np.abs(self.edir[kk] @ self.edir[bb].T)
+                ratio = self.len[bb][None, :] / np.maximum(self.len[kk][:, None], 1e-300)
+                cs[(bb[None, :] == kk[:, None]) | (ratio < PAR_LEN) | (ratio > 1.0 / PAR_LEN) | (cs <= PAR)] = -1.0
+                j = cs.argmax(axis=1)
+                ok = cs[np.arange(len(kk)), j] > 0
+                # (only a run of equal steps on equal strips - a polygon's: test12's planes 7-17 mm wide meeting at
+                # 12.4 and 15.7 degrees, two CAD faces each, went one with the 5-15% of FF_ALIKE)
+                c = bb[j]
+                lo_, hi_ = self.pwid[kk].min(axis=1), self.pwid[kk].max(axis=1)
+                ok &= (np.abs(self.ang[c] - self.ang[kk]) <= FAR_PATCH_ALIKE * self.ang[kk]) & (hi_ <= (1 + FAR_PATCH_ALIKE) * lo_)
+                far[kk[ok]] = self.ang[c[ok]]
+                fcurv[kk[ok]] = self.curv[c[ok]]
 
 
 def score(m):
@@ -298,10 +393,29 @@ def score(m):
     # strip beside it - test12/14's tangent planes (the six measured: 2762 -> 2839 faces whole, caught 86.4 -> 87.6%,
     # 100 mm more false. The strip's elongation, tried too, told nothing more)
     strong |= (pn_big == 2) & (hi >= PLANE2_RATIO * np.maximum(lo, 1e-300)) & (m.ang > PLANE2_ANG)
+    # (a fine mesh's plane is often one quad beside a round cut into strips 50-400 times narrower, its first strip
+    # turning 0.8-1 degree: synthetic parts meshed by BRepMesh at 0.005 mm, ribs and blended corners whole 71 -> 100%,
+    # 84 -> 97%. The six measured: the same)
+    strong |= (pn_big == 2) & (hi >= PLANE2_FAR * np.maximum(lo, 1e-300)) & (m.ang > PLANE2_FAR_ANG)
     # two flat patches meeting at a few degrees - two planes - unless either side's next edge turns about as much: a
     # cylinder's quads, or a chord wall's planes, turn alike at every strip (the six measured: 614 mm caught, 82 false,
     # mostly test12/14's planes 3-10 degrees apart, under the crease rules)
     strong |= (m.pn.min(axis=1) >= 2) & (m.ang > FF_ANG) & ~(alike(m.far_a, FF_ALIKE) | alike(m.far_b, FF_ALIKE))
+    # ... and where the next edge does turn alike, if the two patches' vertices lie on no one cylinder or cone - not
+    # a polygon's sides but two faces: test14's planes 15 degrees apart along one edge 133 mm long, a step of a
+    # coarse round beside them. Kept after the gaps are closed, not a lead for them (test10 lost a gap's 4.9 mm)
+    poly = (m.pn.min(axis=1) >= 2) & (m.ang > FF_ANG) & ~strong & ~m.flat
+    m.poly_off = np.zeros(len(m.ef), bool)
+    if poly.any():
+        pt = defaultdict(list)
+        for i, p_ in enumerate(m.patch.tolist()):
+            pt[p_].append(i)
+        off = {}
+        for k in np.flatnonzero(poly).tolist():
+            key = tuple(sorted((int(m.patch[m.ef[k, 0]]), int(m.patch[m.ef[k, 1]]))))
+            if key not in off:
+                off[key] = min(r for r, _ in _surfaces(m, np.array(pt[key[0]] + pt[key[1]]))) >= FF_OFF * FIT_TOL
+            m.poly_off[k] = off[key]
     both = (m.el_a >= 3.0) & (m.el_b >= 3.0)
     mixed = ((m.el_a >= 4.0) & (m.el_b < 2.0)) | ((m.el_b >= 4.0) & (m.el_a < 2.0))
     # (over 10 degrees - unless the edge across the strip, on either side, turns about as much: a coarse round turns
@@ -310,6 +424,10 @@ def score(m):
     # false contours on test12/14)
     crease = (m.ang > 10.0) & ~(alike(m.far_a, CREASE_ALIKE) | alike(m.far_b, CREASE_ALIKE))
     weak = (both & (m.cosd < 0.9)) | mixed | (m.dsize > 1.0) | crease
+    # (the triangles change wholly across - Mesh.tess TESS_WEAK - the surface turning a degree at least, the long sides
+    # not along each other: test13's rolling-ball blends against their cylinders and tori, 3-7 degrees, alike in size.
+    # Without the angle test10's flat fans came apart; without the direction test12 had 4 faces more, 31 mm false more)
+    weak |= (m.tess >= TESS_WEAK) & (m.ang >= TESS_WEAK_ANG) & (m.cosd < 0.99)
 
     # (a face's first strip turns from its tangent neighbour by half a step - or by half of each one's step: less, for
     # its width, than the strip turns on its other side. ONLY A HINT: where the strips are cut into triangles between
@@ -319,6 +437,7 @@ def score(m):
         return (far >= STEP_MIN) & (far < SHARP) & (m.curv < STEP_K * fcurv)
 
     strong &= ~m.flat
+    m.strong = strong
     weak &= ~strong & ~m.flat
     m.hint = (weak | step(m.far_a, m.fcurv_a) | step(m.far_b, m.fcurv_b)) & ~m.flat
     return strong, weak
@@ -458,9 +577,13 @@ def absorb_small(m, lab, cut, min_tris=ABSORB_TRIS, max_frac=ABSORB_FRAC):
         for i in ts:
             for k in m.t_edges[i]:
                 j = int(m.ef[k, 1]) if int(m.ef[k, 0]) == i else int(m.ef[k, 0])
-                if lab[j] != l and (best is None or m.ang[k] < best[0]):
-                    best = (m.ang[k], int(lab[j]))
-        if best is None or best[0] >= SHARP or farea[l] > max_frac * farea[best[1]]:
+                # (across a strong mark last: a coarse round's crumbs went, by its flattest side, to the cylinder it
+                # is tangent to - the round's first strip turns least - and the two faces were one. The six measured:
+                # 10 faces more whole, 7 mm more false)
+                key = (bool(m.strong[k]), m.ang[k])
+                if lab[j] != l and (best is None or key < best[0]):
+                    best = (key, int(lab[j]))
+        if best is None or best[0][1] >= SHARP or farea[l] > max_frac * farea[best[1]]:
             continue
         to = best[1]
         lab[ts] = to
@@ -470,9 +593,558 @@ def absorb_small(m, lab, cut, min_tris=ABSORB_TRIS, max_frac=ABSORB_FRAC):
     return lab
 
 
-def merge_fitted(m, lab, kind, tol=FIT_TOL):
+def settle_borders(m, lab, tol=FIT_TOL):
     """
-    Faces next to each other that are one plane ("plane") or one cylinder or cone ("axial") together - every vertex of
+    A border row given to the wrong one of two analytic faces: its triangles off their own face's surface (by more
+    than SETTLE_OFF x tol) and on the neighbour's (within tol) go across, row by row. Each surface is fitted on its
+    face's triangles away from every border - its core. test17's flange (OpenSCAD, a 7.7-degree polygon): the torus'
+    first row, 0.027 mm under the top plane, stayed with the plane along 18 mm - the contour a step down there.
+    """
+    P = m.topo.vpos
+    a, b = m.ef[:, 0], m.ef[:, 1]
+    lab = lab.copy()
+    tris = defaultdict(list)
+    for i, l in enumerate(lab.tolist()):
+        tris[l].append(i)
+    onb = np.zeros(len(lab), bool)
+    k = lab[a] != lab[b]
+    onb[a[k]] = True
+    onb[b[k]] = True
+    surf = {}
+    surf_r = {}
+    for l, ts in tris.items():
+        ts = np.asarray(ts)
+        if len(ts) < SETTLE_CORE:
+            continue
+        core = ts[~onb[ts]]
+        # (a fan's triangles all reach the border - test17's top plane: all of them, trimmed of what is off)
+        for g in ((core,) if len(core) >= SETTLE_CORE else ()) + (ts,):
+            V = P[np.unique(m.tv[g])]
+            fs = [(r, f) for r, f in _surfaces(m, g)]
+            rr, p = _round_prim(m, g, V, centred=True)
+            if p is not None:
+                fs.append((rr, lambda X, p=p: np.abs(p.dist(X))))
+            fs = [x for x in fs if np.isfinite(x[0])]
+            if not fs:
+                continue
+            r, f = min(fs, key=lambda x: x[0])
+            if r >= tol and g is ts:
+                on = f(P[m.tv[ts]].reshape(-1, 3)).reshape(-1, 3).max(axis=1) < tol
+                if float(m.area[ts][on].sum()) < SETTLE_KEEP * float(m.area[ts].sum()) or on.sum() < SETTLE_CORE:
+                    continue
+                g2 = ts[on]
+                fs = [(r2, f2) for r2, f2 in _surfaces(m, g2)]
+                rr, p = _round_prim(m, g2, P[np.unique(m.tv[g2])], centred=True)
+                if p is not None:
+                    fs.append((rr, lambda X, p=p: np.abs(p.dist(X))))
+                fs = [x for x in fs if np.isfinite(x[0])]
+                if not fs:
+                    continue
+                r, f = min(fs, key=lambda x: x[0])
+            if r < tol:
+                surf[l] = f
+                surf_r[l] = r
+                break
+    for _ in range(SETTLE_PASSES):
+        k = np.nonzero(lab[a] != lab[b])[0]
+        cand = defaultdict(set)
+        for j in k.tolist():
+            x, y = int(lab[a[j]]), int(lab[b[j]])
+            if x in surf and y in surf:
+                cand[int(a[j])].add(y)
+                cand[int(b[j])].add(x)
+        moves = {}
+        for t, ys in cand.items():
+            Q = P[m.tv[t]]
+            x = int(lab[t])
+            own = float(surf[x](Q).max())
+            need = tol
+            if own <= SETTLE_OFF * tol:
+                # (or much nearer the neighbour's surface than its own - SETTLE_NEAR times, if off its own by
+                # SETTLE_FLOOR: a tangent border. p08's corner torus R 3 r 2, its first rows within tol of the
+                # cylinder r 2 they meet, went with it; test4 and the synthetic rounds lost 90 mm of false contours.
+                # test13's sphere corners take a row each the ICP truth gives the cylinders, wrongly: on the sphere
+                # within 4e-7, 5e-4 off a cylinder its face holds to 5e-7, the truth's own residual 0.015)
+                # (a needle only if it is what spoils its own face's fit, SETTLE_WORST of it: near a line, its vertices
+                # are on any surface through it - test18's, 20 mm long and 5 microns wide, on a plane within 8e-6 and
+                # 4e-4 off the cylinder its face holds to 4e-3; test6's, 28 mm long, the worst of a face of 4 needles)
+                if own <= SETTLE_FLOOR or (m.elong[t] >= NEEDLE_EL and own < SETTLE_WORST * surf_r[x]):
+                    continue
+                need = own / SETTLE_NEAR
+            for y in sorted(ys):
+                dy = float(surf[y](Q).max())
+                # (and on it as its own face is: test0's row 1.6e-4 off a plane its face fits to 4e-7 - a blend's)
+                if dy < need and (need >= tol or dy <= max(SETTLE_ON * surf_r[y], SETTLE_ON_FLOOR)):
+                    moves[t] = y
+                    break
+        if not moves:
+            break
+        for t, y in moves.items():
+            lab[t] = y
+    # a needle face (NEEDLE_TRIS, NEEDLE_EL) is no face: its normal is noise, and the angles at its sides with it.
+    # (Also a face of a few triangles on two neighbours' surfaces, given to the one with the longer border - a ledge:
+    # test17 lost 11 analytic faces whole and 48 mm of true edges, the flange's notches 0.05 mm wide going the wrong way)
+    tris = defaultdict(list)
+    for i, l in enumerate(lab.tolist()):
+        tris[l].append(i)
+    k = np.nonzero(lab[a] != lab[b])[0]
+    side = defaultdict(lambda: defaultdict(float))
+    for j in k.tolist():
+        x, y = int(lab[a[j]]), int(lab[b[j]])
+        side[x][y] += m.len[j]
+        side[y][x] += m.len[j]
+    for l, ts in list(tris.items()):
+        if not ts or not side[l]:
+            continue
+        if float(m.elong[ts].min()) < NEEDLE_EL or len(ts) > NEEDLE_TRIS:
+            # a small face, not a needle, all its vertices on the one neighbour's surface (as that face is, see
+            # SETTLE_ON - within SPLIT_TOL at most), is that face's: p04's foot torus R 15 r 3 kept 10 lone triangles
+            # 2.5-5 times its others' size, turning 3-8 degrees at all three sides, from the flood on (their
+            # neighbours then pieces of the torus too small to take them). A true face of a triangle or two has a
+            # vertex off each neighbour - its corners are where two of them meet - or a crease between
+            if len(ts) >= ABSORB_TRIS or float((2.0 * m.area[ts] / np.maximum(m.lmax[ts], 1e-300)).max()) <= tol:
+                continue
+            # (nor across a crease: p06's flat of two triangles on a bar, its four corners on the cylinder, 50 degrees
+            # off it)
+            creased = {int(lab[m.ef[k, 1]] if lab[m.ef[k, 0]] == l else lab[m.ef[k, 0]])
+                       for i in ts for k in m.t_edges[i] if lab[m.ef[k, 0]] != lab[m.ef[k, 1]] and m.sharp[k]}
+            V = P[np.unique(m.tv[ts])]
+            on = [y for y in side[l] if y in surf and y not in creased and len(tris[y]) > SETTLE_CORE
+                  and float(surf[y](V).max()) < min(SPLIT_TOL, max(SETTLE_ON * surf_r[y], SETTLE_ON_FLOOR))]
+            if len(on) == 1:
+                lab[ts] = on[0]
+                tris[on[0]] += ts
+                tris[l] = []
+            continue
+        # an island - all its border but the ends on one face - is that face's: test17's knob, a needle 31 mm long and
+        # under a micron wide standing 31 degrees off the cylinder all its vertices lie on, a crease on both sides
+        to = max(side[l], key=side[l].get)
+        if side[l][to] >= ISLAND_SHARE * sum(side[l].values()) and tris[to]:
+            lab[ts] = to
+            tris[to] += ts
+            tris[l] = []
+            continue
+        # else, wider than tol, the one neighbour's whose surface holds it: test17's bore, a chord 22 mm long and 0.04
+        # wide from a slot's arch to the rim, tilted 29 degrees, every vertex on the cylinder. (Narrower, its vertices
+        # are on any surface near: test14's true faces of one triangle 1-8 microns wide)
+        if float((2.0 * m.area[ts] / np.maximum(m.lmax[ts], 1e-300)).max()) <= tol:
+            continue
+        V = P[np.unique(m.tv[ts])]
+        on = [y for y in side[l] if y in surf and len(tris[y]) > SETTLE_CORE and float(surf[y](V).max()) < tol]
+        if len(on) == 1:
+            lab[ts] = on[0]
+            tris[on[0]] += ts
+            tris[l] = []
+    # a strip - one row of facets, no vertex inside it - each of whose triangles lies on the surface of a face beside
+    # it (as that face does, SETTLE_ON) and turns from it no more than that face's facets turn from each other there
+    # (CRUMB_SAME x the STRIP_TURN percentile): a row of the tessellation, one plane where its vertices are - p18's
+    # bent tube r 3, its top row one plane over both bends and both straights, 70 triangles 66 mm long. (A true face's
+    # triangles have a vertex off the surface beside, or turn more than its facets)
+    k = np.nonzero(lab[a] != lab[b])[0]
+    bv = np.zeros(len(P), bool)
+    bv[m.ev[k].ravel()] = True
+    tris = defaultdict(list)
+    for i, l in enumerate(lab.tolist()):
+        tris[l].append(i)
+    turns = {}
+    for l, ts in list(tris.items()):
+        if l not in surf or not bv[m.tv[ts]].all():
+            continue
+        go = {}
+        for t in ts:
+            Q = P[m.tv[t]]
+            for j in m.t_edges[t]:
+                u = int(m.ef[j, 1] if m.ef[j, 0] == t else m.ef[j, 0])
+                y = int(lab[u])
+                if y == l or y not in surf or len(tris[y]) <= SETTLE_CORE:
+                    continue
+                if float(surf[y](Q).max()) >= min(SPLIT_TOL, max(SETTLE_ON * surf_r[y], SETTLE_ON_FLOOR)):
+                    continue
+                if y not in turns:
+                    e = np.flatnonzero((lab[a] == y) & (lab[b] == y))
+                    turns[y] = float(np.percentile(m.ang[e], STRIP_TURN)) if len(e) else 0.0
+                if m.ang[j] <= CRUMB_SAME * turns[y]:
+                    go[t] = y
+                    break
+            if t not in go:
+                break
+        if len(go) == len(ts):
+            for t, y in go.items():
+                lab[t] = y
+    return lab
+
+
+def _stair_share(m, k, deg=STAIR_TURN):
+    """
+    Length share of the border edges k whose two ends both turn over deg degrees, opposite ways (about the surface's
+    normal): a staircase across the triangles. A CAD edge is a smooth curve the mesher samples - a circle of few sides
+    turns every vertex the same way.
+    """
+    P = m.topo.vpos
+    ev = m.ev[k]
+    nb = defaultdict(list)
+    for j, (u, v) in enumerate(ev.tolist()):
+        nb[u].append((j, v))
+        nb[v].append((j, u))
+    t = {}
+    for v, x in nb.items():
+        if len(x) != 2:
+            continue
+        (j1, u1), (j2, u2) = x
+        d1, d2 = P[v] - P[u1], P[u2] - P[v]
+        cr = np.cross(d1, d2)
+        n = m.N[m.ef[k[j1]]].sum(axis=0) + m.N[m.ef[k[j2]]].sum(axis=0)
+        ang = math.degrees(math.atan2(float(np.linalg.norm(cr)), float(d1 @ d2)))
+        t[v] = ang if float(cr @ n) >= 0.0 else -ang
+    z = sum(float(m.len[k[j]]) for j, (u, v) in enumerate(ev.tolist())
+            if u in t and v in t and t[u] * t[v] < 0.0 and min(abs(t[u]), abs(t[v])) > deg)
+    return z / max(float(m.len[k].sum()), 1e-12)
+
+
+def merge_stairs(m, lab, tol=FIT_TOL):
+    """
+    Two free-form faces (no plane, cylinder, cone, torus or sphere holds either within tol) whose border is a
+    staircase - STAIR_SHARE of it turning back and forth - are one: test17's slot ends (OpenSCAD), each bowl parted
+    down the middle along the ring and radial edges in turn: 3 of its 5 bowls whole, the six and the synthetic parts
+    the same but p09 coarse (30 mm false less). (Free-form pairs in general, closed: test13's true borders between
+    B-spline blends carry the same marks - but run straight)
+    """
+    a, b = m.ef[:, 0], m.ef[:, 1]
+    P = m.topo.vpos
+    members = defaultdict(list)
+    for i, l in enumerate(lab.tolist()):
+        members[l].append(i)
+    free = {}
+
+    def is_free(l):
+        if l not in free:
+            ts = np.array(members[l])
+            free[l] = (len(ts) >= CRUMB_TRIS and min(r for r, _ in _surfaces(m, ts)) >= tol
+                       and _round_fit(m, ts, P[np.unique(m.tv[ts])]) >= tol)
+        return free[l]
+
+    bord = defaultdict(list)
+    for k in np.nonzero(lab[a] != lab[b])[0].tolist():
+        x, y = int(lab[a[k]]), int(lab[b[k]])
+        bord[(min(x, y), max(x, y))].append(k)
+    par = {}
+
+    def find(x):
+        while par.get(x, x) != x:
+            x = par[x]
+        return x
+
+    for (x, y), ks in sorted(bord.items()):
+        ks = np.array(ks)
+        if m.sharp[ks].any() or not (is_free(x) and is_free(y)) or _stair_share(m, ks) < STAIR_SHARE:
+            continue
+        rx, ry = find(x), find(y)
+        if rx != ry:
+            par[max(rx, ry)] = min(rx, ry)
+    if not par:
+        return lab
+    return np.array([find(int(x)) for x in lab.tolist()])
+
+
+def _closest_on_tris(X, T, k=16):
+    """(distance, closest point) from each point X to the triangles T (n x 3 x 3), among the k whose centroids are
+    nearest - an upper bound where a needle's centroid lies further than k others"""
+    from scipy.spatial import cKDTree
+    kk = min(k, len(T))
+    _, j = cKDTree(T.mean(axis=1)).query(X, kk)
+    j = np.asarray(j).reshape(len(X), kk)
+    A, B, Cc = T[j, 0], T[j, 1], T[j, 2]
+    p = X[:, None, :]
+    ab, ac, ap = B - A, Cc - A, p - A
+    d1, d2 = (ab * ap).sum(-1), (ac * ap).sum(-1)
+    bp = p - B
+    d3, d4 = (ab * bp).sum(-1), (ac * bp).sum(-1)
+    cp = p - Cc
+    d5, d6 = (ab * cp).sum(-1), (ac * cp).sum(-1)
+    va = d3 * d6 - d5 * d4
+    vb = d5 * d2 - d1 * d6
+    vc = d1 * d4 - d3 * d2
+    den = np.where(np.abs(va + vb + vc) > 1e-300, va + vb + vc, 1e-300)
+    v, w = vb / den, vc / den
+    Q = A + ab * v[..., None] + ac * w[..., None]           # inside the face
+    with np.errstate(divide="ignore", invalid="ignore"):
+        e_ab = np.clip(np.nan_to_num(d1 / (d1 - d3)), 0, 1)
+        e_ac = np.clip(np.nan_to_num(d2 / (d2 - d6)), 0, 1)
+        e_bc = np.clip(np.nan_to_num((d4 - d3) / ((d4 - d3) + (d5 - d6))), 0, 1)
+    out = (va <= 0) | (vb <= 0) | (vc <= 0)
+    cands = [A + ab * e_ab[..., None], A + ac * e_ac[..., None], B + (Cc - B) * e_bc[..., None]]
+    De = np.stack([np.linalg.norm(p - q, axis=-1) for q in cands])
+    Qe = np.stack(cands)
+    ie = De.argmin(axis=0)
+    Qo = np.take_along_axis(Qe, ie[None, ..., None].repeat(3, -1), 0)[0]
+    Q = np.where(out[..., None], Qo, Q)
+    D = np.linalg.norm(p - Q, axis=-1)
+    i = D.argmin(axis=1)
+    r = np.arange(len(X))
+    return D[r, i], Q[r, i]
+
+
+def _inertia(m, ts):
+    """(area, centroid, spread - eigenvalues of the area-weighted centroids' covariance -, their axes)"""
+    w = m.area[ts]
+    X = m.cent[ts]
+    A = float(w.sum())
+    mu = (X * w[:, None]).sum(axis=0) / A
+    D = X - mu
+    ev, evec = np.linalg.eigh((D * w[:, None]).T @ D / A)
+    return A, mu, ev, evec
+
+
+def _copy_share(m, u, z, iu, iz, iters=30):
+    """the share of vertices within COPY_TOL of the other's triangles - the least of both ways - with the triangles u
+    moved onto z: their principal axes matched (the four turns), then ICP"""
+    P = m.topo.vpos
+    Xu, Xz = P[np.unique(m.tv[u])], P[np.unique(m.tv[z])]
+    Tu, Tz = P[m.tv[u]], P[m.tv[z]]
+    best = 0.0
+    for sg in ((1, 1, 1), (1, -1, -1), (-1, 1, -1), (-1, -1, 1)):
+        Rm = iz[3] @ np.diag(sg) @ iu[3].T
+        if np.linalg.det(Rm) < 0:
+            Rm = iz[3] @ np.diag((-sg[0], -sg[1], -sg[2])) @ iu[3].T
+        t = iz[1] - Rm @ iu[1]
+        for _ in range(iters):
+            _, Q = _closest_on_tris(Xu @ Rm.T + t, Tz)
+            mx, mq = Xu.mean(axis=0), Q.mean(axis=0)
+            U, _, Vt = np.linalg.svd((Xu - mx).T @ (Q - mq))
+            Dg = np.diag([1.0, 1.0, float(np.sign(np.linalg.det(Vt.T @ U.T)))])
+            Rm = Vt.T @ Dg @ U.T
+            t = mq - Rm @ mx
+        d1, _ = _closest_on_tris(Xu @ Rm.T + t, Tz)
+        d2, _ = _closest_on_tris((Xz - t) @ Rm, Tu)
+        best = max(best, min(float((d1 < COPY_TOL).mean()), float((d2 < COPY_TOL).mean())))
+    return best
+
+
+def merge_copies(m, lab, tol=FIT_TOL):
+    """
+    Two free-form faces (no plane, cylinder, cone, torus or sphere holds either within tol) whose union is a copy of
+    one free-form face elsewhere - as large (COPY_AREA), as spread (COPY_SPREAD), and moved onto it COPY_IN of either's
+    vertices within COPY_TOL of the other's triangles - are one: a patterned feature, however its copies were cut
+    into triangles. test17's slot ends, OpenSCAD hulls, one in two halves where the triangles turned 6 times finer
+    (4 of its 5 alike); test14's two faces of 47 triangles, two halves of 21 and 28-30 each. The six, the synthetic
+    parts: the unions that matched another face's size and spread, 0.84 of the vertices within at most.
+    """
+    a, b = m.ef[:, 0], m.ef[:, 1]
+    P = m.topo.vpos
+    members = defaultdict(list)
+    for i, l in enumerate(lab.tolist()):
+        members[l].append(i)
+    free = sorted(l for l, ts in members.items() if len(ts) >= CRUMB_TRIS
+                  and min(r for r, _ in _surfaces(m, np.array(ts))) >= tol
+                  and _round_fit(m, np.array(ts), P[np.unique(m.tv[ts])]) >= tol)
+    if len(free) < 3:
+        return lab
+    inv = {l: _inertia(m, np.array(members[l])) for l in free}
+    fs = set(free)
+    bord = defaultdict(list)
+    for k in np.nonzero(lab[a] != lab[b])[0].tolist():
+        x, y = int(lab[a[k]]), int(lab[b[k]])
+        if x in fs and y in fs:
+            bord[(min(x, y), max(x, y))].append(k)
+    par = {}
+
+    def find(x):
+        while par.get(x, x) != x:
+            x = par[x]
+        return x
+    for (x, y), ks in sorted(bord.items()):
+        if m.sharp[ks].any() or find(x) == find(y):
+            continue
+        u = np.array(sorted(members[x] + members[y]))
+        iu = _inertia(m, u)
+        for z in free:
+            if z in (x, y):
+                continue
+            iz = inv[z]
+            if abs(iz[0] - iu[0]) > COPY_AREA * iu[0] or np.any(np.abs(iz[2] - iu[2]) > COPY_SPREAD * iu[2].max()):
+                continue
+            if _copy_share(m, u, np.array(members[z]), iu, iz) >= COPY_IN:
+                rx, ry = find(x), find(y)
+                par[max(rx, ry)] = min(rx, ry)
+                break
+    if not par:
+        return lab
+    return np.array([find(int(x)) for x in lab.tolist()])
+
+
+def absorb_crumbs(m, lab, tol=FIT_TOL):
+    """
+    A crumb - under CRUMB_TRIS triangles, under ABSORB_FRAC of the neighbour's area - joins the free-form neighbour (no
+    plane, cylinder, cone, torus or sphere holds it within tol) it shares the longest side with, over any mark but a
+    crease. test17's blends (OpenSCAD hulls, every edge turning 3-7 degrees with the triangles fanning across): 1-7
+    triangles each between two halves of a slot's end, a dozen per blend. (Toward an analytic neighbour, closed: the
+    crumbs of a true small face have their vertices on the neighbour's surface too - test12's lost faces)
+    """
+    lab = lab.copy()
+    a, b = m.ef[:, 0], m.ef[:, 1]
+    P = m.topo.vpos
+    members = defaultdict(list)
+    for i, l in enumerate(lab.tolist()):
+        members[l].append(i)
+    free = {}
+
+    def is_free(l):
+        if l not in free:
+            ts = np.array(members[l])
+            free[l] = (len(ts) >= CRUMB_TRIS and min(r for r, _ in _surfaces(m, ts)) >= tol
+                       and _round_fit(m, ts, P[np.unique(m.tv[ts])]) >= tol)
+        return free[l]
+
+    cross = (lab[a] != lab[b]) & ~m.sharp
+    side = defaultdict(lambda: defaultdict(float))
+    for k in np.nonzero(cross)[0]:
+        la, lb = int(lab[a[k]]), int(lab[b[k]])
+        side[la][lb] += m.len[k]
+        side[lb][la] += m.len[k]
+    crumbs = sorted((l for l, ts in members.items() if len(ts) < CRUMB_TRIS), key=lambda l: float(m.area[members[l]].sum()))
+    tnb = defaultdict(list)
+    for x, y in zip(a.tolist(), b.tolist()):
+        tnb[x].append(y)
+        tnb[y].append(x)
+    ein = {}                         # (triangle, triangle) -> edge
+
+    def edge(x, y):
+        if not ein:
+            for k, (u, v) in enumerate(zip(a.tolist(), b.tolist())):
+                ein[(u, v)] = ein[(v, u)] = k
+        return ein[(x, y)]
+
+    def off_chords(l, o):
+        """o a coarse polygon's wall (_chord_axial) and the crumb l not on it, its chords' sag allowed: test17's
+        knob and the first row of a slot's blend, tilted 6.8 degrees, a vertex 62 microns inside (the sag 48)"""
+        ts = np.array(members[o])
+        s = _surfaces(m, ts)
+        if len(s) < 2:
+            return False
+        q = _chord_axial(m, ts, P[np.unique(m.tv[ts])], s[1][1].prim)
+        if q is None:
+            return False
+        d = q[0].dist(P[np.unique(m.tv[members[l]])])
+        return float(d.max()) >= tol or float(d.min()) <= -(tol + q[1])
+
+    def like_inside(l, o):
+        """the crumb turns from o by no more than o's triangles turn from each other beside it (CRUMB_SAME x their
+        median): a piece of o's facets, whatever cylinder its few vertices fit - test17's slot blends, hulls turning
+        5 degrees at every edge, a crumb of 6 triangles at each"""
+        mo = set(members[o])
+        ml = set(members[l])
+        ring = {y for t in ml for y in tnb[t] if y in mo}
+        if not ring:
+            return False
+        cross = [(float(m.ang[edge(t, y)]), float(m.len[edge(t, y)])) for t in ml for y in tnb[t] if y in mo]
+        inner = [float(m.ang[edge(t, y)]) for t in ring for y in tnb[t] if y in mo]
+        if not inner:
+            return False
+        ac = sum(x * w for x, w in cross) / max(sum(w for _, w in cross), 1e-12)
+        # (and alike triangles: a true small face is finer than the face around it - p09's loft, the crumb's
+        # triangles 9-16 times smaller, test12's 2-4 times)
+        r = float(np.median(m.area[sorted(ring)])) / max(float(np.median(m.area[sorted(ml)])), 1e-300)
+        return ac <= CRUMB_SAME * float(np.median(inner)) and 1.0 / CRUMB_SIZE <= r <= CRUMB_SIZE
+    par = {}
+
+    def find(x):
+        while par.get(x, x) != x:
+            x = par[x]
+        return x
+
+    for l in crumbs:
+        A = float(m.area[members[l]].sum())
+        # (not a crumb among analytic faces: a true small face beside a cylinder or plane - test12's 20 faces)
+        tot = sum(side[l].values())
+        ana = sum(ln for o, ln in side[l].items() if len(members[find(o)]) >= CRUMB_TRIS and not is_free(find(o)))
+        if ana > CRUMB_ANALYTIC * tot:
+            continue
+        best = None
+        for o, ln in side[l].items():
+            o = find(o)
+            if o == l or len(members[o]) < CRUMB_TRIS or A > ABSORB_FRAC * float(m.area[members[o]].sum()):
+                continue
+            if (best is None or ln > best[0]) and is_free(o) and not off_chords(l, o):
+                best = (ln, o)
+        if best is None:
+            continue
+        o = best[1]
+        # (nor a crumb that is a plane or a cylinder itself, of CRUMB_OWN triangles at least: test12's planes of 5-7)
+        if len(members[l]) >= CRUMB_OWN:
+            s = _surfaces(m, np.array(members[l]))
+            if s[0][0] < tol or (min(r for r, _ in s) < tol and not like_inside(l, o)):
+                continue
+        par[l] = o
+        members[o].extend(members[l])
+        for x, ln in side[l].items():
+            if find(x) != o:
+                side[o][find(x)] += ln
+    if not par:
+        return lab
+    return np.array([find(int(x)) for x in lab.tolist()])
+
+
+
+def absorb_enclosed(m, lab, share=ENCLOSED_SHARE, area=ENCLOSED_AREA, ang=ENCLOSED_ANG):
+    """
+    A face all but enclosed by one other (ENCLOSED_SHARE of its border), a speck beside it (ENCLOSED_AREA of its area)
+    and hardly turning from it (under ENCLOSED_ANG degrees along that border, mean by length) is that face's: the
+    exporter's density changes inside a B-spline ring a few triangles off, and absorb_crumbs leaves them - 4 to 7
+    triangles fit a plane. test12 -23 mm false, the synthetics -30 mm (p09's fine loft 41 -> 28 faces), test18's
+    needle fans of 19-28 triangles at the legs' tops, test15 7 faces less; nothing lost. (Up to 5% of the area:
+    test15 lost a torus of 1259 triangles at 0.6 degrees. From 1 degree: test12's true faces of 4-6 triangles inside
+    B-splines, 1.0-1.5 degrees)
+    """
+    a, b = m.ef[:, 0], m.ef[:, 1]
+    lab = lab.copy()
+    k = np.nonzero(lab[a] != lab[b])[0]
+    side = defaultdict(lambda: defaultdict(float))
+    turn = defaultdict(lambda: defaultdict(float))
+    for j in k.tolist():
+        x, y = int(lab[a[j]]), int(lab[b[j]])
+        for p, q in ((x, y), (y, x)):
+            side[p][q] += m.len[j]
+            turn[p][q] += m.len[j] * m.ang[j]
+    A = defaultdict(float)
+    tris = defaultdict(list)
+    for i, (l, ar) in enumerate(zip(lab.tolist(), m.area.tolist())):
+        A[l] += ar
+        tris[l].append(i)
+    P = m.topo.vpos
+
+    def exact(l):
+        """on a plane, cylinder, cone, torus or sphere to the mesh's own precision: a CAD face's"""
+        g = np.array(tris[l])
+        rs = [r for r, _ in _surfaces(m, g)]
+        rr = _round_prim(m, g, P[np.unique(m.tv[g])], centred=True)[0]
+        return min(rs + [rr if rr is not None and np.isfinite(rr) else np.inf]) < ENCLOSED_EXACT
+    to_of = {}
+    for l, sd in side.items():
+        to = max(sd, key=sd.get)
+        # (bigger - up to ENCLOSED_FREE - if on no surface within FREE_TOL and small: a strip of 13 long triangles
+        # inside test12's B-splines of 427, 6% of the area, on a cylinder within 2-4 microns, its density changed at
+        # 0.7 degrees. Within 1e-4 test15 lost two faces of 10-18 triangles at 6-7e-4; past ENCLOSED_TRIS a torus of
+        # 1268 triangles, 3.3e-3 off its torus)
+        if (sd[to] >= share * sum(sd.values()) and turn[l][to] / sd[to] < ang
+                and (A[l] <= area * A[to]
+                     or (A[l] <= ENCLOSED_FREE * A[to] and len(tris[l]) <= ENCLOSED_TRIS and not exact(l)))):
+            to_of[l] = to
+    def root(x):
+        seen = set()
+        while x in to_of and x not in seen:
+            seen.add(x)
+            x = to_of[x]
+        return x
+    for l in to_of:
+        r = root(l)
+        if r != l:
+            lab[lab == l] = r
+    return lab
+
+def merge_fitted(m, lab, kind, tol=FIT_TOL, only=None, around=True):
+    """
+    Faces next to each other that are one plane ("plane"), one cylinder or cone ("axial") or one torus or sphere
+    ("round", see _round_fit) together - every vertex of
     both within `tol` of the surface fitted to them - become one face: the exporter's vertices lie ON the CAD's surface,
     what the triangles between them do doesn't matter. A plane cut into flat patches with slivers between (their far
     vertex a micron off the plane, turning a degree) was parted at every sliver: test12, a 558 mm2 plane in 8 faces.
@@ -483,6 +1155,8 @@ def merge_fitted(m, lab, kind, tol=FIT_TOL):
     more, 0.2% of the CAD edges' length lost, test10 99 -> 106 faces whole. (Spheres: 1 face less, 170 mm false less;
     a looser tol, or no minimum of triangles, lost 20-60 faces. A height-field polynomial for the free-form faces of
     test12/14, degree 2-4: 180 mm false less, but test12 0.7% of the area whole less, test4 3 faces with degree 4)
+    `only`: pairs with one of these faces; `around`: a torus' axis scanned over the faces around too, if the pair's
+    own fit finds none.
     """
     P = m.topo.vpos
     a, b = m.ef[:, 0], m.ef[:, 1]
@@ -506,6 +1180,12 @@ def merge_fitted(m, lab, kind, tol=FIT_TOL):
             r = float(np.abs((V - ctr) @ n).max())
             return r if r < tol and tilt(la, n) <= PLANE_NANG and tilt(lb, n) <= PLANE_NANG else math.inf
         ts = np.array(tris[la] + tris[lb])
+        if kind == "round":
+            r = _round_fit(m, ts, V)
+            if math.isinf(r) and around:
+                ctx = np.array(sorted(set().union(*(tris[x] for x in ring[la] | ring[lb] | {la, lb}))))
+                r = _round_fit(m, ts, V, ctx)
+            return r
         try:
             p = R.fit_axial(V, m.N[ts], m.area[ts], shallow=True)
             if p is not None:
@@ -515,10 +1195,13 @@ def merge_fitted(m, lab, kind, tol=FIT_TOL):
         return float(np.abs(p.dist(V)).max()) if p is not None else math.inf
 
     small = 1 if kind == "plane" else AXIAL_TRIS
+    ring = defaultdict(set)     # the faces across a smooth edge
+    for k in np.nonzero((lab[a] != lab[b]) & ~m.sharp)[0]:
+        ring[int(lab[a[k]])].add(int(lab[b[k]])); ring[int(lab[b[k]])].add(int(lab[a[k]]))
     pairs = set()
     for k in np.nonzero((lab[a] != lab[b]) & ~m.sharp)[0]:
         la, lb = int(lab[a[k]]), int(lab[b[k]])
-        if min(len(tris[la]), len(tris[lb])) >= small:
+        if min(len(tris[la]), len(tris[lb])) >= small and (only is None or la in only or lb in only):
             pairs.add((min(la, lb), max(la, lb)))
     cand = []
     for la, lb in pairs:
@@ -548,6 +1231,145 @@ def merge_fitted(m, lab, kind, tol=FIT_TOL):
     if not par:
         return lab
     return np.array([find(int(l)) for l in lab.tolist()])
+
+
+def _chord_axial(m, ts, V, p, tol=FIT_TOL):
+    """
+    (cylinder or cone, sag) if the vertices V of the triangles ts lie on one within tol but for some inside it by its
+    chords' sag at most - else None. A coarse mesh's cylinder is a polygon: its corners on the surface, and where
+    another face cuts its facets the new vertices are on the chords, inside: test17's knob, an OpenSCAD 47-gon r 21.5
+    cut by its flutes and its fillet, vertices 45 microns in - in 50 faces. Fitted again without the vertices inside,
+    CHORD_ON of them on it; the sag from the facets' widest chord across the axis, the polygon's step no more than
+    CHORD_STEP degrees.
+    """
+    try:
+        for _ in range(3):
+            d = p.dist(V)
+            on = d > -tol
+            if on.all() or on.mean() < CHORD_ON:
+                break
+            p = R.lm_refine(p, V[on], stall=True)
+            if p is None or getattr(p, "kind", None) != "axial":
+                return None
+    except Exception:
+        return None
+    d = p.dist(V)
+    on = np.abs(d) < tol
+    if not np.isfinite(d).all() or on.mean() < CHORD_ON or float(d.max()) >= tol:
+        return None
+    sg = _chord_sag(m, ts, p)
+    if sg <= 0 or float(d.min()) <= -(sg + tol):
+        return None
+    # (the corners on CHORD_RULINGS rulings at least: two planes at 15 degrees have their three edges on a cylinder
+    # and the rest inside it - test12's, two CAD faces each)
+    u = np.cross(p.axis, [1.0, 0.0, 0.0] if abs(p.axis[0]) < 0.9 else [0.0, 1.0, 0.0])
+    u /= np.linalg.norm(u)
+    w = np.cross(p.axis, u)
+    X = V[on] - p.center
+    th = np.degrees(np.arctan2(X @ w, X @ u))
+    return (p, sg) if len(np.unique(np.round(th / CHORD_RULE_DEG))) >= CHORD_RULINGS else None
+
+
+def _chord_sag(m, ts, p):
+    """how far inside the cylinder or cone p the chords of the triangles ts may lie: c^2 / 8r of the widest across the
+    axis - 0 if that is a step of over CHORD_STEP degrees (a polygon of a few sides: planes)"""
+    T = m.topo.vpos[m.tv[np.asarray(ts)]]
+    E = np.concatenate([T[:, 1] - T[:, 0], T[:, 2] - T[:, 1], T[:, 0] - T[:, 2]])
+    c = float(np.linalg.norm(E - np.outer(E @ p.axis, p.axis), axis=1).max())
+    rad = max(float(p.r0), 1e-9)
+    return 0.0 if c / rad > math.radians(CHORD_STEP) else c * c / (8.0 * rad)
+
+
+def _round_fit(m, ts, V, ctx=None):
+    """
+    The largest distance of the vertices V from the torus or sphere fitted to the triangles ts (inf: neither) - and the
+    facets turning from it by GROW_ANG at most, all but GROW_OFF of their area: a plane triangulated without inner
+    vertices has them all on its border (a bar's top disc, on the circle its rim's round starts from, fitted that
+    round's torus within 2e-6 mm). A round's strips are cut where the exporter's density changes: BRepMesh left a boss's
+    tori in 40-52 faces, coarse lathe and slot rounds in 10-30 (synthetic parts: 1820 mm of false contours less of
+    2240, the six measured the same). ctx: refit's axis failed, try _torus_scan's too - on the faces' own facets and
+    on those of the faces around them (a coarse round's facets turn 20 degrees from its surface: their axis is off).
+    With ROUND_PASSES, synthetic parts 1795 -> 1224 mm false, a coarse lathe round 87 -> 100% whole; the six the same
+    but test12 5 mm false less and two tiny cylinders (1 and 0.2 mm2) in one torus, 8 s more on test12, 11 on test14.
+    """
+    return _round_prim(m, ts, V, ctx)[0]
+
+
+def _round_prim(m, ts, V, ctx=None, centred=False):
+    """(largest distance of V, the torus or sphere) - _round_fit's best surface; (inf, None) if none. centred: the
+    axis read on the points centred too (_revolution_axis; settle_borders only - everywhere, a crossed hole's saddle
+    fitted a torus and kept its crumbs: p06 34 mm false more)"""
+    best = (math.inf, None)
+    fits = [lambda: R.fit_torus(m.cent[ts], m.N[ts], m.area[ts]), lambda: R.fit_sphere(V)]
+    if centred:
+        fits.append(lambda: R._torus_on_axis(m.cent[ts], _revolution_axis(m.cent[ts], m.N[ts], m.area[ts])))
+    if ctx is not None:     # (refit's axis failed: scan, on the faces' own facets and with the faces around)
+        for x in (ts, ctx):
+            fits += [lambda p=p: p for p in _torus_scan(m.cent[x], m.N[x], m.area[x], V)]
+    for f_ in fits:
+        try:
+            p = f_()
+            if p is None:
+                continue
+            p = R.lm_refine(p, V, stall=True)
+            d = np.abs(p.dist(V))
+            if not np.isfinite(d).all():
+                continue
+            off = np.abs(np.einsum("ij,ij->i", p.normal_at(m.cent[ts]), m.N[ts])) < math.cos(math.radians(GROW_ANG))
+            if float(m.area[ts][off].sum()) <= GROW_OFF * float(m.area[ts].sum()) and float(d.max()) < best[0]:
+                best = (float(d.max()), p)
+        except Exception:
+            pass
+    return best
+
+
+def _revolution_axis(P, N, W):
+    """
+    refit.revolution_axis on the points centred and scaled: its system mixes p x n (tens of mm) with n (one), and
+    the smallest singular vector leans to the big column. test17's flange round (R 47, r 3, around the z axis 18 mm
+    under the points' mean) came 15 degrees off - no torus; centred, within 2e-6 mm
+    """
+    w = np.maximum(W, 1e-12)
+    ctr = (P * w[:, None]).sum(axis=0) / w.sum()
+    s = float(np.sqrt((w * ((P - ctr) ** 2).sum(axis=1)).sum() / w.sum()))
+    if not s > 0:
+        return None
+    q = R.revolution_axis((P - ctr) / s, N, W)
+    return None if q is None else (q[0], q[1] * s + ctr)
+
+
+def _torus_scan(P, N, W, V, steps=90):
+    """
+    A narrow sector of a torus is nearly a cylinder: refit's revolution_axis() then takes the sector's own generator
+    for the axis (p05's coarse lathe round, 12 degree sectors: no torus). The true axis lies in the span of the two
+    least singular vectors of the same system: the three whose tori fit the vertices V best, best first.
+    """
+    A = np.column_stack([np.cross(P, N), -N]) * np.sqrt(np.maximum(W, 1e-12))[:, None]
+    try:
+        Vt = np.linalg.svd(A, full_matrices=False)[2]
+    except np.linalg.LinAlgError:
+        return []
+    if len(Vt) < 4:         # (fewer facets than unknowns: any axis)
+        return []
+    out = []
+    for t in np.linspace(0.0, math.pi, steps, endpoint=False):
+        v = math.cos(t) * Vt[-1] + math.sin(t) * Vt[-2]
+        mm, g = v[:3], v[3:]
+        nm = float(np.linalg.norm(mm))
+        if nm < 1e-9:
+            continue
+        a = mm / nm
+        p = R._torus_on_axis(V, (a, -np.cross(a, g / nm)))
+        if p is not None:
+            out.append((p.rms, t, p))
+    out.sort(key=lambda x: x[0])
+    keep = []     # the three best minima, 10 degrees apart at least
+    for _, t, p in out:
+        if all(min(abs(t - u), math.pi - abs(t - u)) > math.radians(10) for u, _ in keep):
+            keep.append((t, p))
+        if len(keep) == 3:
+            break
+    return [p for _, p in keep]
 
 
 def _join_small(m, lab, tol=SMALL_TOL, fold=SMALL_FOLD, min_verts=SMALL_VERTS):
@@ -613,6 +1435,7 @@ def grow_axial(m, lab, tol=FIT_TOL, ang=GROW_ANG):
         nb[x].add(y)
         nb[y].add(x)
     cos_ang = math.cos(math.radians(ang))
+    sag = {}                         # id(surface) -> how far inside its chords may lie (_chord_axial)
 
     def surface(ts, start=None):
         V = P[np.unique(m.tv[ts])]
@@ -624,11 +1447,19 @@ def grow_axial(m, lab, tol=FIT_TOL, ang=GROW_ANG):
         if p is None or getattr(p, "kind", None) != "axial":
             return None
         d = np.abs(p.dist(V))
-        return p if np.isfinite(d).all() and float(d.max()) < tol else None
+        if np.isfinite(d).all() and float(d.max()) < tol:
+            sag[id(p)] = _chord_sag(m, ts, p)
+            return p
+        q = _chord_axial(m, ts, V, p, tol)
+        if q is not None:
+            sag[id(q[0])] = q[1]
+            return q[0]
+        return None
 
     def lies_on(p, ts):
         ts = np.asarray(ts)
-        if float(np.abs(p.dist(P[np.unique(m.tv[ts])])).max()) >= tol:
+        d = p.dist(P[np.unique(m.tv[ts])])
+        if float(d.max()) >= tol or float(d.min()) <= -(tol + sag.get(id(p), 0.0)):
             return False
         # (by area: a sliver between a letter's outline and a far vertex has its three vertices on the surface and
         # any plane at all around its long side - test9's fans, hundreds of them, kept two faces of one r 404 wall)
@@ -644,7 +1475,7 @@ def grow_axial(m, lab, tol=FIT_TOL, ang=GROW_ANG):
     def take_part(l, p, mine, x):
         """the triangles of a free-form neighbour x (no plane, cylinder or cone holds it within SPLIT_TOL) that lie on
         the surface p within FREE_TOL, joined to the face l, if the triangles change across where they part from the
-        rest of x (FREE_TESS, as split_fitted's free-form rest): test9's rim over the lettering, six coarse facets of
+        rest of x (TAKE_TESS; split_fitted asks FREE_TESS of its free-form rest): test9's rim over the lettering, six coarse facets of
         the r 404 wall in one face with the lip's chord wall beside them, 5.4 degrees apart"""
         ts = tris[x]
         if len(ts) < SPLIT_TRIS or fits_any(ts, SPLIT_TOL):
@@ -666,14 +1497,55 @@ def grow_axial(m, lab, tol=FIT_TOL, ang=GROW_ANG):
                 if y in cand and y not in part:
                     part.add(y)
                     st.append(y)
-        if not part or 2 * len(part) >= len(ts):
+        # (even most of x: test17's knob, a band of needles round each slot with the slot's blends - the cylinder
+        # part the most of it, 31 mm long)
+        if not part:
             return None
         inP = np.zeros(len(lab), bool)
         inP[list(part)] = True
         inX = lab == x
         bd = (inP[a] != inP[b]) & inX[a] & inX[b]
-        if not bd.any() or float((m.tess[bd] * m.len[bd]).sum() / m.len[bd].sum()) < FREE_TESS:
+        tb = float((m.tess[bd] * m.len[bd]).sum() / m.len[bd].sum()) if bd.any() else 0.0
+        # (or alike triangles, but the rest turning away at once: test17's chord walls, every vertex on the cylinder,
+        # the slot's blend beside them 7.8 degrees off)
+        if tb < TAKE_TESS and not (bd.any() and float((m.ang[bd] * m.len[bd]).sum() / m.len[bd].sum()) >= TAKE_ANG):
             return None
+        # (alike triangles across - under FREE_TESS - only if x is no torus or sphere either: a box's corner sphere
+        # lies on its edge rounds' cylinders within a micron along the seam, and gave them a strip)
+        if tb < FREE_TESS and _round_fit(m, ts, P[vs]) < tol:
+            return None
+        # (and what the part cuts off from the rest of x, if it lies on the surface too: test17's knob, a facet of two
+        # needles 37 mm tall left in a slot's wall when the knob took the triangle that tied them - a vertex 4 microns
+        # inside, on a chord - and beyond them the knob's foot by that slot, out of reach)
+        rest = set(ts.tolist()) - part
+        pieces = []
+        while rest:
+            st = [rest.pop()]
+            c = [st[0]]
+            while st:
+                for y in tnb[st.pop()]:
+                    if y in rest and lab[y] == x:
+                        rest.discard(y)
+                        st.append(y)
+                        c.append(y)
+            pieces.append(c)
+        if len(pieces) > 1:
+            pieces.sort(key=len)
+            for c in pieces[:-1]:
+                if lies_on(p, c):
+                    part |= set(c)
+        # (a part TAKE_GROW times the face's triangles or more: only if the union is a cylinder or cone within
+        # TAKE_EXACT, or the rest turns away TAKE_TURN degrees. A fragment of a free-form face, a few rulings any
+        # cylinder fits, took the face it came from: p19's extruded B-spline, r 20 +- 0.15, 4-7 triangles taking
+        # 44-369 of it within FREE_TOL of r 18-19, the union within 1.5e-4..1.1e-3. Without TAKE_TURN test14 lost a
+        # B-spline of 82 triangles that a fragment of 7 carved out of a merged face, its rest 4.8 degrees off.
+        # Measured: synthetic parts 884 -> 847 mm false, p19 fine whole, test14 2803 -> 2786 mm; the rest the same)
+        if len(part) >= TAKE_GROW * len(mine) and not (bd.any() and float((m.ang[bd] * m.len[bd]).sum() / m.len[bd].sum()) >= TAKE_TURN):
+            u = np.asarray(list(mine) + sorted(part))
+            V = P[np.unique(m.tv[u])]
+            q2 = _axial_fit(m, u, V)
+            if q2 is None or float(np.abs(q2.dist(V)).max()) >= TAKE_EXACT:
+                return None
         return sorted(part)
 
     def holds(ts):
@@ -682,7 +1554,10 @@ def grow_axial(m, lab, tol=FIT_TOL, ang=GROW_ANG):
         u = np.asarray(ts)
         V = P[np.unique(m.tv[u])]
         q2 = _axial_fit(m, u, V)
-        return q2 is not None and float(np.abs(q2.dist(V)).max()) < tol
+        if q2 is None:
+            return False
+        # (or a polygon's, its chords inside by their sag: _chord_axial)
+        return float(np.abs(q2.dist(V)).max()) < tol or _chord_axial(m, u, V, q2, tol) is not None
 
     def fits_any(ts, t):
         return any(r < t for r, _ in _surfaces(m, np.asarray(ts)))
@@ -814,8 +1689,16 @@ def _surfaces(m, g, scan=False):
     fitted to them (`scan`: by _axial_fit - slivers weighed down, the cone's axis scanned where the normals can't
     tell it; for the coarse faces and the hints only. split_fitted's seeds read so parted test10's blend
     otherwise, a "sphere" hint of 17 triangles came out of it)"""
-    P = m.topo.vpos
     g = np.asarray(g)
+    memo = m.__dict__.setdefault("_surf_memo", {})
+    key = (bool(scan), g.tobytes())     # (the same triangle sets come back from merge/split/hints: 1.4 of 8 s on test12)
+    if key not in memo:
+        memo[key] = _surfaces_fit(m, g, scan)
+    return memo[key]
+
+
+def _surfaces_fit(m, g, scan):
+    P = m.topo.vpos
     V = P[np.unique(m.tv[g])]
     ctr = V.mean(axis=0)
     n = np.linalg.svd(V - ctr, full_matrices=False)[2][2]
@@ -878,6 +1761,12 @@ def split_fitted(m, lab, tol=FIT_TOL, part_tol=SPLIT_TOL):
     def fits(g, t):
         return any(r < t for r, _ in _surfaces(m, g))
 
+    def chord_wall(ts):
+        """one cylinder or cone but for vertices inside it by its chords' sag (_chord_axial): a coarse polygon's
+        facets where another face cuts them - test17's knob came apart in its 47 sides"""
+        s = _surfaces(m, ts)
+        return len(s) > 1 and _chord_axial(m, ts, P[np.unique(m.tv[ts])], s[1][1].prim) is not None
+
     def trivial(g):
         """a part any surface fits: a strip or two of a coarse wall, as few vertices as the surface has unknowns"""
         return len(np.unique(m.tv[np.asarray(list(g))])) <= SPLIT_TRIVIAL
@@ -929,15 +1818,16 @@ def split_fitted(m, lab, tol=FIT_TOL, part_tol=SPLIT_TOL):
                     c.append(y)
         return c
 
-    def grow(seed, ts, vs, reg, only=None):
+    def grow(seed, ts, vs, reg, only=None, within=None):
         """(area, triangles, which surface) - the connected triangles on the seed's side of a surface fitted to
-        reg, within tol; the biggest of the plane's and the axial's"""
+        reg, within tol (or `within`); the biggest of the plane's and the axial's"""
+        t_ = tol if within is None else within
         best = None
         for j, (r, f) in enumerate(_surfaces(m, reg)):
-            if r >= tol or (only is not None and j != only):
+            if r >= t_ or (only is not None and j != only):
                 continue
             ok = np.zeros(len(P), bool)
-            ok[vs[f(P[vs]) < tol]] = True
+            ok[vs[f(P[vs]) < t_]] = True
             if not ok[m.tv[seed]].all():
                 continue
             c = piece(seed, set(ts[ok[m.tv[ts]].all(axis=1)].tolist()))
@@ -985,44 +1875,294 @@ def split_fitted(m, lab, tol=FIT_TOL, part_tol=SPLIT_TOL):
             if trivial_split(ts, groups):
                 return None
             return groups if all(fits(c, part_tol) for c in groups) else None
-        if not fits(np.array(sorted(S)), FREE_TOL):
+        d = extruded(ts) if len(ts) <= CARVE_FACE else None
+        if d is not None:
+            # (a coarse extrusion, its profile arcs of several radii: test12's walls along y, cylinders r 24.1, 24.3,
+            # 28.7 and 2 met at 0.5-4.7 degrees, no mark between them, the triangles alike across - carved anew
+            # within part_tol, not from the part grown within tol. test12 87.3 -> 89.0% of the area whole, the rest
+            # identical. Carved within tol and settled: B-spline profiles in strips, test14 +200 mm false, test9's
+            # letters in 8-11 pieces; without CARVE_APART test12 +55 mm, test14 +120 mm. The synthetic ribs' rounds
+            # and their 0.2 mm plane, 2 facets: 96 -> 100%. The parts off the axis or loose joined into one free-form
+            # part, at most CARVE_FREE of the area: test12's B-spline among four cylinders, 89.0 -> 90.1%; without the
+            # cap test14 +34 mm false, a face 3/4 free-form with a few exact strips)
+            parts = carve(ts, np.random.default_rng(len(ts)))
+            parts, free = (None, 0) if parts is None else off_axis(*parts, d)
+            if (parts is not None and len(parts) > 1 and min(len(c) for c in parts) >= CARVE_TRIS
+                    and sum(trivial(c) for c in parts) <= 1 and along(parts[free:], d)
+                    and sum(float(m.area[c].sum()) for c in parts[:free]) <= CARVE_FREE * A):
+                return sorted(parts, key=lambda c: -float(m.area[c].sum()))
+        # (a big part - SPLIT_BIG triangles - within tol: test18's cylinder of 322 triangles in a loft's face of 9600,
+        # its vertices up to 2.4 microns off, past FREE_TOL)
+        loose = not fits(np.array(sorted(S)), FREE_TOL)
+        if loose and (len(S) < SPLIT_BIG or not fits(np.array(sorted(S)), tol)):
             return None
         inS = np.zeros(len(lab), bool)
         inS[list(S)] = True
         inF = lab == l
         bd = (inS[a] != inS[b]) & inF[a] & inF[b]
-        if not bd.any() or float((m.tess[bd] * m.len[bd]).sum() / m.len[bd].sum()) < FREE_TESS:
+        if not bd.any() or float((m.tess[bd] * m.len[bd]).sum() / m.len[bd].sum()) < FREE_TESS * (SPLIT_LOOSE_TESS if loose else 1):
             return None
         return None if trivial_split(ts, [sorted(S)] + rest) else [sorted(S)] + rest
+
+    def extruded(ts):
+        """the direction most facets' normals are square to (EXTRUDE_SHARE of the area within EXTRUDE_ANG), else
+        None: a profile swept along it (a facet across non-adjacent rulings tilts)"""
+        N = m.N[ts]
+        d = np.linalg.svd(N * np.sqrt(m.area[ts])[:, None], full_matrices=False)[2][-1]
+        ok = np.abs(N @ d) < np.sin(np.radians(EXTRUDE_ANG))
+        return d if float(m.area[ts][ok].sum()) >= EXTRUDE_SHARE * float(m.area[ts].sum()) else None
+
+    def along(groups, d):
+        """every group's own surface swept along d: a cylinder's or cone's axis, a plane square to it"""
+        lim = np.sin(np.radians(EXTRUDE_AXIS))
+        for g in groups:
+            r, f = min(_surfaces(m, np.array(g)), key=lambda x: x[0])
+            p = getattr(f, "prim", None)
+            if p is None:
+                n = np.linalg.svd(P[np.unique(m.tv[g])] - P[np.unique(m.tv[g])].mean(0), full_matrices=False)[2][2]
+                if abs(float(n @ d)) > lim:
+                    return False
+            elif float(np.linalg.norm(np.cross(np.asarray(p.axis, float), d))) > lim:
+                return False
+        return True
+
+    def off_axis(parts, n, d):
+        """(parts, k): carve's parts (n[j] carved pieces in parts[j]) with those off d or fitting past FREE_TOL joined
+        where they touch, first, k of them joins of two pieces or more - one free-form face between a profile's arcs,
+        carved in strips"""
+        off = [j for j, g in enumerate(parts)
+               if n[j] > 1 or not along([g], d) or min(r for r, _ in _surfaces(m, np.array(sorted(g)))) > FREE_TOL]
+        pid = {t: j for j in off for t in parts[j]}
+        up = {j: j for j in off}
+
+        def root(x):
+            while up[x] != x:
+                x = up[x]
+            return x
+        for t, j in pid.items():
+            for y in nb[t]:
+                k = pid.get(y)
+                if k is not None and root(k) != root(j):
+                    up[root(k)] = root(j)
+        joined = defaultdict(list)
+        for j in off:
+            joined[root(j)].append(j)
+        many = {r for r, js in joined.items() if sum(n[j] for j in js) > 1}
+        free = [sum((parts[j] for j in joined[r]), []) for r in many]
+        return free + [g for j, g in enumerate(parts) if j not in up or root(j) not in many], len(free)
+
+    def carve(c, rng):
+        """(parts, n): the triangles c in parts each fitting a plane, cylinder or cone within tol - the biggest grown
+        from seeds first, then the pieces left over, CARVE_MAX at most - and how many pieces each part joins (two
+        fitting one surface within tol); None if a piece grows nothing"""
+        parts, work, bits = [], [np.array(sorted(c))], []
+        while work:
+            g = work.pop()
+            if len(g) < CARVE_TRIS:
+                bits.append(g.tolist())
+                continue
+            if fits(g, part_tol):
+                parts.append(g.tolist())
+                continue
+            if len(parts) + len(work) + 2 > CARVE_MAX:
+                return None
+            vs_g = np.unique(m.tv[g])
+            inG = set(g.tolist())
+            best = None
+            for s in (g if len(g) <= SPLIT_SEEDS else rng.choice(g, SPLIT_SEEDS, replace=False)).tolist():
+                reg = {s}
+                fr = [s]
+                for _ in range(2):
+                    fr = [y for x in fr for y in nb[x] if y in inG and y not in reg and not reg.add(y)]
+                if len(reg) < 3:
+                    continue
+                q = grow(s, g, vs_g, np.array(sorted(reg)), within=part_tol)
+                if q is not None and (best is None or q[0] > best[0]):
+                    best = q + (s,)
+            if best is None:          # (nothing grows on it: leftovers for the parts beside)
+                bits.append(g.tolist())
+                continue
+            for _ in range(3):
+                q = grow(best[3], g, vs_g, np.array(best[1]), best[2], within=part_tol)
+                if q is None or q[0] <= best[0] + 1e-12:
+                    break
+                best = q + (best[3],)
+            S_ = set(best[1])
+            if len(S_) == len(g):
+                parts.append(g.tolist())
+                continue
+            parts.append(sorted(S_))
+            work += [np.array(sorted(x)) for x in comps([t for t in g.tolist() if t not in S_])]
+        # (leftovers of a triangle or two to the part beside them along the longest border, if it still fits: the
+        # last facets of an arc whose part grew a row short)
+        pid = {t: j for j, c_ in enumerate(parts) for t in c_}
+        own_bits = set()
+        for bit in bits:
+            share = defaultdict(float)
+            for t in bit:
+                for e in m.t_edges[t]:
+                    o = int(a[e]) if int(b[e]) == t else int(b[e])
+                    if o in pid:
+                        share[pid[o]] += m.len[e]
+            j = max(share, key=share.get) if share else None
+            if j is None or not fits(np.array(sorted(parts[j] + bit)), tol):
+                if len(bit) >= CARVE_TRIS and fits(np.array(sorted(bit)), tol):
+                    parts.append(bit)       # (a narrow face of its own: test12's cylinder r 50.8, 3 facets)
+                    own_bits.add(len(parts) - 1)
+                    for t in bit:
+                        pid[t] = len(parts) - 1
+                    continue
+                return None
+            if not fits(np.array(sorted(parts[j] + bit)), tol):
+                return None
+            parts[j] = parts[j] + bit
+            for t in bit:
+                pid[t] = j
+        # (each two grown parts side by side far apart as one surface - CARVE_APART, or CARVE_RATIO times their own
+        # fit: a B-spline profile carved greedily into arcs within part_tol has neighbours that fit one surface just
+        # past it, test14 0.007-0.027 mm; the true arcs of test12 and test14 0.026-0.4, and the synthetic ribs' two
+        # exact rounds with the 0.2 mm plane between them) - unless one surface fits both within tol: one part, the
+        # strips of a B-spline carved into arcs, test12 0.002-0.003 mm)
+        seen_, up = set(), list(range(len(parts)))
+
+        def root(x):
+            while up[x] != x:
+                up[x] = up[up[x]]
+                x = up[x]
+            return x
+        for t, j in pid.items():
+            for e in m.t_edges[t]:
+                o = int(a[e]) if int(b[e]) == t else int(b[e])
+                k = pid.get(o)
+                if k is None or k == j or j in own_bits or k in own_bits or (min(j, k), max(j, k)) in seen_:
+                    continue
+                seen_.add((min(j, k), max(j, k)))
+                u_ = min(r for r, _ in _surfaces(m, np.array(sorted(parts[j] + parts[k]))))
+                own = max(min(r for r, _ in _surfaces(m, np.array(sorted(parts[x])))) for x in (j, k))
+                if u_ < tol:
+                    up[root(j)] = root(k)       # (one surface: a B-spline profile's arcs together again, free-form)
+                elif u_ < CARVE_APART and u_ < CARVE_RATIO * own:
+                    return None
+        out, n = defaultdict(list), defaultdict(int)
+        for j, c_ in enumerate(parts):
+            out[root(j)] += c_
+            n[root(j)] += 1
+        return list(out.values()), [n[r] for r in out]
+
+    def leak(l, ts, vs, A, rng):
+        """
+        A torus or sphere that leaked into the face where it meets it tangentially - its parts that are the face's
+        rest; else None. test18's tori of 556 and 570 triangles, 4% of a loft's face: the contours all round them
+        but for 4-6 mm where they turn into the loft at 1-3 degrees, as on either side. From LEAK_SEEDS seeds the
+        LEAK_RINGS rings around, the torus fitted with its axis scanned (_round_prim's ctx: a patch's own fit is
+        anywhere) and grown, fitted again on what it took; kept if LEAK_TRIS_MIN triangles at least and its border
+        inside the face is at most LEAK_SHARE of all its border - the rest already contours. Whatever its share of
+        the face and of the border, if the rest is planes, cylinders or cones (a bent tube's bend between straights).
+        """
+        inF = lab == l
+        done = np.zeros(len(lab), bool)
+        for s in rng.choice(ts, min(LEAK_SEEDS, len(ts)), replace=False).tolist():
+            if done[s]:
+                continue
+            reg = {s}
+            fr = [s]
+            for _ in range(LEAK_RINGS):
+                fr = [y for x in fr for y in nb[x] if y not in reg and not reg.add(y)]
+            cur = np.array(sorted(reg))
+            if len(cur) < ROUND_MIN or any(r < tol for r, _ in _surfaces(m, cur)):
+                continue
+            best = None
+            for _ in range(4):
+                p = _round_prim(m, cur, P[np.unique(m.tv[cur])], cur)[1]
+                if p is None:
+                    break
+                ok = np.zeros(len(P), bool)
+                ok[vs[np.abs(p.dist(P[vs])) < tol]] = True
+                if not ok[m.tv[s]].all():
+                    break
+                c = np.array(sorted(piece(s, set(ts[ok[m.tv[ts]].all(axis=1)].tolist()))))
+                if best is None or len(c) > len(best):
+                    best = c
+                if len(c) <= len(cur):
+                    break
+                cur = c
+            if best is None:
+                continue
+            done[best] = True
+            # (trimmed to part_tol: the loft turns away from the torus so slowly that a row or two beside it lies
+            # within tol too - test18's tori took 110 triangles of it)
+            p = _round_prim(m, best, P[np.unique(m.tv[best])], best)[1]
+            if p is None:
+                continue
+            ok = np.zeros(len(P), bool)
+            ok[vs[np.abs(p.dist(P[vs])) < part_tol]] = True
+            if not ok[m.tv[s]].all():
+                continue
+            best = np.array(sorted(piece(s, set(best[ok[m.tv[best]].all(axis=1)].tolist()))))
+            if len(best) < LEAK_TRIS_MIN:
+                continue
+            # (nearly all the face, or inside it all round, if what is left is planes, cylinders or cones of more
+            # than SPLIT_TRIVIAL vertices: p18's short cylinder between two bends, 0.6 mm of a tube r 3, 4.6% of its
+            # face; the fine p18's bend between the straight and the short cylinder, both in its face)
+            S = set(best.tolist())
+            rest = comps([t for t in ts.tolist() if t not in S])
+            exact = bool(rest) and all(not trivial(c) and fits(np.asarray(c), part_tol) for c in rest)
+            if float(m.area[best].sum()) > (1 - SPLIT_PART) * A and not exact:
+                continue
+            inS = np.zeros(len(lab), bool)
+            inS[best] = True
+            bd = inS[a] != inS[b]
+            inner = bd & inF[a] & inF[b]
+            sh = float(m.len[inner].sum()) / max(float(m.len[bd].sum()), 1e-300)
+            # (or more of it, LEAK_SHARE_TESS, if the triangles change all along it: where the CAD mesher's faces
+            # meet, not a fit inside one. p08's fillet r 2 round a pocket: a corner torus between two straight
+            # cylinders of the same r, its border a third inside the face - 2r / (r + 2R), the corner R 5. test18's
+            # legs: the tori split off on all four alike, 558 -> 104 triangles off its 180-degree symmetry)
+            if not exact and sh > LEAK_SHARE and (sh > LEAK_SHARE_TESS or
+                                    float((m.tess[inner] * m.len[inner]).sum() / m.len[inner].sum()) < FREE_TESS):
+                continue
+            return [best.tolist()] + rest
+        return None
 
     work = [l for l, ts in tris.items() if len(ts) >= SPLIT_TRIS]
     while work:
         l = work.pop()
         ts = np.array(tris[l])
-        if fits(ts, part_tol):
+        if fits(ts, part_tol) or chord_wall(ts):
             continue
         vs = np.unique(m.tv[ts])
         A = float(m.area[ts].sum())
-        seeds = ts if len(ts) <= SPLIT_SEEDS else np.random.default_rng(len(ts)).choice(ts, SPLIT_SEEDS, replace=False)
-        cands, seen = [], set()
-        for s in seeds:
-            s = int(s)
-            reg = {s}
-            fr = [s]
-            for _ in range(2):
-                fr = [y for x in fr for y in nb[x] if y not in reg and not reg.add(y)]
-            if len(reg) < 3:
-                continue
-            g = grow(s, ts, vs, np.array(sorted(reg)))
-            if g is not None and frozenset(g[1]) not in seen:
-                seen.add(frozenset(g[1]))
-                cands.append(g + (s,))
-        cands.sort(key=lambda x: -x[0])
-        groups = None
-        for best in cands[:SPLIT_TRY]:  # the biggest part first; the next if it doesn't part the face
-            groups = attempt(l, ts, vs, A, best)
+        rng = np.random.default_rng(len(ts))
+        seeds = ts if len(ts) <= SPLIT_SEEDS else rng.choice(ts, SPLIT_SEEDS, replace=False)
+        rounds = [seeds]
+        if len(ts) > SPLIT_SEED_PER * SPLIT_SEEDS:
+            # (then, if those part nothing, as many by area: test18's cylinder, 37% of a face of 9600 triangles by area,
+            # 3% by count. Not with the first: their biggest part came before the one that parted test12's hole)
+            rounds.append(rng.choice(ts, SPLIT_SEEDS, replace=False, p=m.area[ts] / m.area[ts].sum()))
+        groups, seen = None, set()
+        for seeds in rounds:
+            cands = []
+            for s in seeds:
+                s = int(s)
+                reg = {s}
+                fr = [s]
+                for _ in range(2):
+                    fr = [y for x in fr for y in nb[x] if y not in reg and not reg.add(y)]
+                if len(reg) < 3:
+                    continue
+                g = grow(s, ts, vs, np.array(sorted(reg)))
+                if g is not None and frozenset(g[1]) not in seen:
+                    seen.add(frozenset(g[1]))
+                    cands.append(g + (s,))
+            cands.sort(key=lambda x: -x[0])
+            for best in cands[:SPLIT_TRY]:  # the biggest part first; the next if it doesn't part the face
+                groups = attempt(l, ts, vs, A, best)
+                if groups is not None:
+                    break
             if groups is not None:
                 break
+        if groups is None and len(ts) >= LEAK_TRIS:
+            groups = leak(l, ts, vs, A, rng)
         if groups is None:
             continue
         for i, c in enumerate(groups):
@@ -1145,12 +2285,104 @@ def split_chords(m, lab, tol=FIT_TOL):
     return lab
 
 
+def smooth_teeth(m, lab, spike=TOOTH_SPIKE, reg=TOOTH_REG, slack=TOOTH_SLACK):
+    """
+    A tooth - a triangle with one side on its own face and two on others - that kinks a border otherwise regular goes
+    across. A spike: both sides on one neighbour, the border folding back round it by `spike` degrees or more, and
+    turning, once it goes, within `slack` of the turning beside it (at most `reg`) - test17's dashes at the bottom
+    corners of the slots' top blend: one triangle of the wall, 0.08 x 0.04 mm, poking into the blend. A corner: one
+    side on each neighbour, smooth with its own face and with one of them (bends under TOOTH_TANGENT, so their
+    surfaces can't tell) and on an edge (TOOTH_EDGE) with the other; it goes to the smooth one if that one's border
+    then runs on as regularly, the kink between TOOTH_CORNER's bounds - test17's slot walls, a triangle of the U blend
+    below on the wall's cylinder, the border a step down at the corner. (The six against the CAD: 6 spikes moved
+    right, 3 to neither face, none wrong; no corner on them. Unbounded, the corner moved a needle of test14 wrong:
+    the border folding back 179 degrees round it)
+    """
+    P = m.topo.vpos
+    a, b = m.ef[:, 0], m.ef[:, 1]
+    cut = np.flatnonzero(lab[a] != lab[b])
+    if not len(cut):
+        return lab
+    te = defaultdict(list)
+    for k, (x, y) in enumerate(m.ef.tolist()):
+        te[x].append(k)
+        te[y].append(k)
+    pair = lambda x, y: (min(x, y), max(x, y))
+    nb = defaultdict(set)                   # (two faces, vertex) -> the next vertices along their border
+    for k in cut.tolist():
+        pr, (u, v) = pair(int(lab[a[k]]), int(lab[b[k]])), m.ev[k].tolist()
+        nb[pr, u].add(v)
+        nb[pr, v].add(u)
+
+    def nxt(pr, v, not_):
+        s = nb.get((pr, v), set()) - {not_}
+        return next(iter(s)) if len(s) == 1 else None
+
+    def turn(u, v, w):
+        d1, d2 = P[v] - P[u], P[w] - P[v]
+        c = float(d1 @ d2) / max(float(np.linalg.norm(d1) * np.linalg.norm(d2)), 1e-300)
+        return float(np.degrees(np.arccos(min(max(c, -1.0), 1.0))))
+
+    def beside(pr, u, v):
+        """border pr's turning at v, coming from u"""
+        w = nxt(pr, v, u)
+        return None if w is None else turn(u, v, w)
+
+    moves = {}
+    for t in np.unique(np.concatenate([a[cut], b[cut]])).tolist():
+        L = int(lab[t])
+        own = [k for k in te[t] if lab[a[k]] == lab[b[k]]]
+        oth = [k for k in te[t] if lab[a[k]] != lab[b[k]]]
+        if len(own) != 1 or len(oth) != 2:
+            continue
+        va, vb = m.ev[own[0]].tolist()
+        vc = next(v for v in m.tv[t].tolist() if v != va and v != vb)
+        side = [int(lab[b[k]] if a[k] == t else lab[a[k]]) for k in oth]
+        if side[0] == side[1]:
+            pr = pair(L, side[0])
+            p, q = nxt(pr, va, vc), nxt(pr, vb, vc)
+            if p is None or q is None:
+                continue
+            rg = [r for r in (beside(pr, va, p), beside(pr, vb, q)) if r is not None]
+            if (rg and max(rg) <= reg
+                    and max(turn(p, va, vc), turn(va, vc, vb), turn(vc, vb, q)) >= spike
+                    and max(turn(p, va, vb), turn(va, vb, q)) <= max(rg) + slack):
+                moves[t] = side[0]
+            continue
+        if m.ang[own[0]] >= TOOTH_TANGENT:
+            continue
+        for (kM, M), (kK, K) in ((tuple(zip(oth, side))), tuple(zip(oth, side))[::-1]):
+            if m.ang[kM] >= TOOTH_TANGENT or m.ang[kK] < TOOTH_EDGE:
+                continue
+            x = next(v for v in m.ev[kM].tolist() if v != vc)
+            y = vb if x == va else va
+            p = nxt(pair(L, M), x, vc)
+            if p is None:
+                continue
+            rg = beside(pair(L, M), x, p)
+            q, r = nxt(pair(L, K), y, vc), nxt(pair(M, K), vc, y)
+            before = max([turn(p, x, vc)] + ([turn(vc, y, q)] if q is not None else []))
+            after = max([turn(p, x, y)] + ([turn(r, vc, y)] if r is not None else []))
+            if (rg is not None and rg <= reg and TOOTH_CORNER[0] <= before <= TOOTH_CORNER[1]
+                    and after <= rg + slack):
+                moves[t] = M
+                break
+    if moves:
+        lab = lab.copy()
+        for t, y in moves.items():
+            lab[t] = y
+    return lab
+
+
 def extract(m):
     """(labels, strong, weak, kept) - the whole pipeline on a Mesh"""
     strong, weak = score(m)
     keep = strong.copy()
     keep |= close_gaps(m, keep, strong, m.hint)
     keep |= weak
+    strong = strong | (m.poly_off & ~m.flat)
+    m.strong = strong
+    keep |= strong
     # nothing changes across: hardly an angle, and alike triangles on both sides - not a contour, whatever marked it
     # (the six measured: 0.66 m of false contours less - mostly in test12/14's free-form faces - for 0.3% of the CAD
     # edges' length. As a mark of its own "the triangles change here" was right one time in five: the exporter's own
@@ -1161,12 +2393,38 @@ def extract(m):
     lab = absorb_small(m, lab, cut)
     lab = merge_fitted(m, lab, "plane")
     lab = merge_fitted(m, lab, "axial")
+    grown = None
+    for _ in range(ROUND_PASSES):   # (a crumb pairs with a face that fixes the surface only once its strips are one)
+        new = merge_fitted(m, lab, "round", only=grown)
+        grown = set(np.unique(new[new != lab]).tolist())
+        lab = new
+        if not grown:
+            break
     lab = grow_axial(m, lab)
+    before = lab
     lab = split_fitted(m, lab)
     lab = split_chords(m, lab)
     # (again: a piece split_fitted parted from a face no surface held is on its neighbour's own surface - test9's
     # r 404 wall, 79 triangles of a mixed face of 117 beside the 691 of the rest)
     lab = grow_axial(m, lab)
+    # (tori and spheres again about the faces the splits changed - within their SPLIT_TOL, on the pair's own fit: a
+    # mixed face held no torus, so its crumbs stayed. p18's two bends and the short cylinder between them, one face
+    # until split_fitted, 25 crumbs of 4-26 triangles. With the axis scanned over the faces around, the synthetic
+    # ribs' parted rounds - two cylinders r 1.4 - were one torus)
+    n = int(max(lab.max(), before.max())) + 1
+    grown = set(np.flatnonzero(np.bincount(lab, minlength=n) != np.bincount(before, minlength=n)).tolist())
+    for _ in range(ROUND_PASSES):
+        new = merge_fitted(m, lab, "round", tol=SPLIT_TOL, only=grown, around=False)
+        grown = set(np.unique(new[new != lab]).tolist())
+        lab = new
+        if not grown:
+            break
+    lab = settle_borders(m, lab)
+    lab = absorb_crumbs(m, lab)
+    lab = absorb_enclosed(m, lab)
+    lab = merge_stairs(m, lab)
+    lab = merge_copies(m, lab)
+    lab = smooth_teeth(m, lab)
     return lab, strong, weak, cut
 
 
@@ -1519,6 +2777,8 @@ class Contours:
             ax = _surfaces(m, g, scan=True)
             if len(ax) > 1 and ax[1][0] < HINT_AXIAL * FIT_TOL:
                 return "cylinder" if abs(float(ax[1][1].prim.slope)) < 1e-3 else "cone"
+            if ax[0][0] < FIT_TOL:     # (a flat piece is a "sphere" r 9000 within `loose` - refit has no radius cap)
+                return "plane"
             for k, fit in (("torus", lambda: R.fit_torus(self.cents[g], m.N[g], m.area[g])), ("sphere", lambda: R.fit_sphere(V))):
                 try:
                     q = fit()
@@ -1577,6 +2837,21 @@ class Contours:
             pf = np.unique(sf[ts])
             share = np.array([self.areas[ts[sf[ts] == p]].sum() for p in pf])
             if share.max() >= HINT_COVER * A:
+                # ⚠️ ...UNLESS THAT ONE FACE IS A B-SPLINE OVER AN EXACT CYLINDER OR CONE: test9's floor and walls
+                # (r 77, r 249, within 1e-6) and test12/14's cylinders r 0.4-8 came as pieces of B-splines.
+                # Not where ours is that B-spline (holds HINT_COVER of it): the conversion drew the same face and
+                # chose the B-spline - test9's walls of 6 facets (cylinder and cone both within 1e-6, mirror halves
+                # came r 569 cylinder and r 403 cone, rim circles -> ellipses) and its r 271 wall under the letters
+                # (16 ellipses of their blends lost).
+                p = int(pf[share.argmax()])
+                if p >= 0 and spline[p] and A < HINT_COVER * float(self.areas[sf == p].sum()):
+                    s = _surfaces(m, ts, scan=True)
+                    # ⚠️ EXACT ONLY, AND 8 VERTICES AT LEAST (a cone fits 6 always, a true B-spline of test12 fit 7
+                    # within 6e-6): test12/14's true CAD cylinders within 4.3e-6, its true B-splines a cylinder within
+                    # 7e-5..9e-4 - 22 of 37 within HINT_EXACT were B-splines (test15's thread alike: cut into 14
+                    # cylinder pieces, +28 false circles)
+                    if s[0][0] >= FIT_TOL and len(s) > 1 and s[1][0] < HINT_SPLINE and len(np.unique(m.tv[ts])) > 7:
+                        out.append(auto_hint(l, ts, s))
                 continue
             s = _surfaces(m, ts, scan=True)
             kind = "plane" if s[0][0] < FIT_TOL else "auto" if len(s) > 1 and s[1][0] < FIT_TOL else None
