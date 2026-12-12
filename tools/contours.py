@@ -144,6 +144,7 @@ ISLAND_SHARE = 0.9              # ... that goes to the face holding this share o
 CRUMB_ANALYTIC = 0.34          # ... unless more than this share of its sides borders an analytic face
 COPY_AREA, COPY_SPREAD = 0.02, 0.03  # merge_copies(): two free-form faces as large as one elsewhere, as spread (inertia)
 COPY_TOL, COPY_IN = 1e-2, 0.95  # ... and moved onto it, this share of either's vertices within this of the other's triangles
+UNION_TOL, UNION_IN = 2e-2, 0.9  # spline_unions(): a face is the moved union's if this share of its area lies this close (mm)
 CRUMB_OWN = 4                   # ... nor if it fits a plane, cylinder or cone itself, of this many triangles
 CRUMB_SAME, CRUMB_SIZE = 1.1, 1.5  # ... unless it turns from the free-form face by this x the face's own turns beside it,
                                 #   its triangles as large within this ratio (then it is a piece of the face's facets)
@@ -895,13 +896,13 @@ def _inertia(m, ts):
     return A, mu, ev, evec
 
 
-def _copy_share(m, u, z, iu, iz, iters=30):
+def _copy_share(m, u, z, iu, iz, iters=30, pose=False):
     """the share of vertices within COPY_TOL of the other's triangles - the least of both ways - with the triangles u
-    moved onto z: their principal axes matched (the four turns), then ICP"""
+    moved onto z: their principal axes matched (the four turns), then ICP. pose: (share, R, t), u moved by x R^T + t"""
     P = m.topo.vpos
     Xu, Xz = P[np.unique(m.tv[u])], P[np.unique(m.tv[z])]
     Tu, Tz = P[m.tv[u]], P[m.tv[z]]
-    best = 0.0
+    best, best_pose = 0.0, (np.eye(3), np.zeros(3))
     for sg in ((1, 1, 1), (1, -1, -1), (-1, 1, -1), (-1, -1, 1)):
         Rm = iz[3] @ np.diag(sg) @ iu[3].T
         if np.linalg.det(Rm) < 0:
@@ -916,8 +917,10 @@ def _copy_share(m, u, z, iu, iz, iters=30):
             t = mq - Rm @ mx
         d1, _ = _closest_on_tris(Xu @ Rm.T + t, Tz)
         d2, _ = _closest_on_tris((Xz - t) @ Rm, Tu)
-        best = max(best, min(float((d1 < COPY_TOL).mean()), float((d2 < COPY_TOL).mean())))
-    return best
+        sh = min(float((d1 < COPY_TOL).mean()), float((d2 < COPY_TOL).mean()))
+        if sh > best:
+            best, best_pose = sh, (Rm, t)
+    return (best,) + best_pose if pose else best
 
 
 def merge_copies(m, lab, tol=FIT_TOL):
@@ -970,6 +973,94 @@ def merge_copies(m, lab, tol=FIT_TOL):
     if not par:
         return lab
     return np.array([find(int(x)) for x in lab.tolist()])
+
+
+def spline_unions(m, lab, sf, spline, tol=FIT_TOL):
+    """
+    Free-form faces that one B-spline of a conversion holds whole (each HINT_COVER of its area on it) are one face:
+    the conversion fitted them together within its tolerance. And so are their copies elsewhere - a copy of the union's
+    largest member (as in merge_copies) gives the move, the faces the moved union covers (UNION_IN of their area within
+    UNION_TOL) are the copy's, kept if the union moved onto them is a copy (COPY_IN). test17's nine sockets at the bore's
+    floor, OpenSCAD hulls cut into 4-6 faces by size jumps of 2-3 degrees: one came as one B-spline, the others in
+    4-12 faces, plane slivers and facets. Returns (labels, the copies' roots) - only the copies need a hint.
+    """
+    P = m.topo.vpos
+    members = defaultdict(list)
+    for i, l in enumerate(lab.tolist()):
+        members[l].append(i)
+    members = {l: np.array(ts) for l, ts in members.items()}
+    area = {l: float(m.area[ts].sum()) for l, ts in members.items()}
+    free_c = {}
+
+    def free(l):
+        if l not in free_c:
+            ts = members[l]
+            free_c[l] = len(ts) < CRUMB_TRIS or min(r for r, _ in _surfaces(m, ts)) >= tol
+        return free_c[l]
+    on = defaultdict(list)
+    for l, ts in members.items():
+        f = sf[ts]
+        p = int(np.bincount(f[f >= 0]).argmax()) if (f >= 0).any() else -1
+        if p >= 0 and spline[p] and m.area[ts[f == p]].sum() >= HINT_COVER * area[l]:
+            on[p].append(l)
+    unions = []
+    for p, ls in on.items():
+        if len(ls) >= 2 and all(free(l) for l in ls) and sum(len(members[l]) >= CRUMB_TRIS for l in ls) >= 2:
+            u = np.concatenate([members[l] for l in ls])
+            # (no crease between them - a crumb's own may turn: test17's socket, 5 triangles at 20-22 degrees)
+            big = [l for l in ls if len(members[l]) >= CRUMB_TRIS]
+            ks = np.nonzero(np.isin(lab[m.ef[:, 0]], big) & np.isin(lab[m.ef[:, 1]], big) & (lab[m.ef[:, 0]] != lab[m.ef[:, 1]]))[0]
+            if not m.sharp[ks].any():
+                unions.append((sum(area[l] for l in ls), ls, u))
+    par, copies = {}, set()
+
+    def find(x):
+        while par.get(x, x) != x:
+            x = par[x]
+        return x
+    from scipy.spatial import cKDTree
+    kd = cKDTree(m.cent)
+    for A, ls, u in sorted(unions, key=lambda x: -x[0]):
+        for l in ls:
+            par[find(l)] = find(ls[0])
+        iu = _inertia(m, u)
+        Tu = P[m.tv[u]]
+        rad = float(np.linalg.norm(Tu - Tu.mean(axis=(0, 1)), axis=2).max())
+        done = set(ls)
+        for x in sorted((l for l in ls if len(members[l]) >= CRUMB_TRIS), key=lambda l: -area[l])[:2]:
+            ix = _inertia(m, members[x])
+            for z in sorted(members, key=lambda l: -area[l]):
+                if z in done or len(members[z]) < CRUMB_TRIS or abs(area[z] - area[x]) > COPY_AREA * area[x]:
+                    continue
+                iz = _inertia(m, members[z])
+                if np.any(np.abs(iz[2] - ix[2]) > COPY_SPREAD * ix[2].max()):
+                    continue
+                sh, Rm, t = _copy_share(m, members[x], members[z], ix, iz, pose=True)
+                if sh < COPY_IN:
+                    continue
+                Tm = Tu @ Rm.T + t
+                near = np.unique(lab[kd.query_ball_point(Tm.mean(axis=(0, 1)), rad)])
+                got = []
+                for l in near.tolist():
+                    if l in done or find(l) in copies:
+                        continue
+                    d, _ = _closest_on_tris(m.cent[members[l]], Tm)
+                    if m.area[members[l]][d < UNION_TOL].sum() >= UNION_IN * area[l]:
+                        got.append(l)
+                if not got or not all(free(l) for l in got):
+                    continue
+                g = np.concatenate([members[l] for l in got])
+                ig = _inertia(m, g)
+                if abs(ig[0] - A) > COPY_AREA * A or _copy_share(m, u, g, iu, ig) < COPY_IN:
+                    continue
+                for l in got:
+                    par[find(l)] = find(got[0])
+                copies.add(find(got[0]))
+                done.update(got)
+    if not par:
+        return lab, set()
+    out = np.array([find(int(x)) for x in lab.tolist()])
+    return out, {find(r) for r in copies}
 
 
 def absorb_crumbs(m, lab, tol=FIT_TOL):
@@ -2825,8 +2916,9 @@ class Contours:
                                     r0=float(p.r0), slope=float(p.slope))
             return h
         out = []
+        lab, copied = spline_unions(m, self.labels, sf, spline)
         groups = defaultdict(list)
-        for i, l in enumerate(self.labels.tolist()):
+        for i, l in enumerate(lab.tolist()):
             groups[l].append(i)
         for l, ts in groups.items():
             ts = np.asarray(ts)
@@ -2836,6 +2928,11 @@ class Contours:
             A = float(self.areas[ts].sum())
             pf = np.unique(sf[ts])
             share = np.array([self.areas[ts[sf[ts] == p]].sum() for p in pf])
+            if l in copied and share.max() < HINT_COVER * A:
+                # (a copy of faces one B-spline holds elsewhere: one free-form face, however the conversion cut it)
+                out.append(dict(type="freeform", label=f"contours face {l}", points=self.cents[ts].tolist(),
+                                areas=self.areas[ts].tolist(), max_dev=HINT_DEV))
+                continue
             if share.max() >= HINT_COVER * A:
                 # ⚠️ ...UNLESS THAT ONE FACE IS A B-SPLINE OVER AN EXACT CYLINDER OR CONE: test9's floor and walls
                 # (r 77, r 249, within 1e-6) and test12/14's cylinders r 0.4-8 came as pieces of B-splines.

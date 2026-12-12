@@ -6193,6 +6193,16 @@ def _fill_on(P, T, Nrep, data, tol, check, check_tol, max_poles, UV, n0, nn, ste
     X = S0.point(GU, GV) + corr(np.c_[GU, GV])
     GU, GV, X = np.r_[GU, UVd[:, 0]], np.r_[GV, UVd[:, 1]], np.vstack([X, Pd])
     Nd = Nrep[D]
+    # ⚠️ A CORNER SLIVER'S NORMAL ISN'T THE SURFACE'S. test17's sockets at the bore's floor (245 facets, one B-spline
+    # within 3.6e-4): in three of the four copies one corner vertex is held by a single facet a twentieth of the median
+    # facet's area, tilted 63 degrees, and the patch was refused for it - the chords' fallback, 1.5e-3 off, came instead
+    # and its rim arcs stayed polylines. A vertex whose facets are all under a tenth of the median doesn't vote.
+    FA = 0.5 * np.linalg.norm(np.cross(P[T[:, 1]] - P[T[:, 0]], P[T[:, 2]] - P[T[:, 0]]), axis=1)
+    pa = np.zeros(len(P))
+    np.maximum.at(pa, T.ravel(), np.repeat(FA, 3))
+    vote = pa[D] >= 0.1 * float(np.median(FA))
+    if not vote.any():
+        vote[:] = True
     for k in steps:
         nu = max(4, int(round(eu / (k * elu))) + _BS_DEG)
         nv = max(4, int(round(ev / (k * elv))) + _BS_DEG)
@@ -6214,7 +6224,7 @@ def _fill_on(P, T, Nrep, data, tol, check, check_tol, max_poles, UV, n0, nn, ste
             # u and v of the poles swapped)
             S = SplineSurf(np.transpose(S.poles, (1, 0, 2)).copy(), kv, ku, local=True)
             nd = -nd
-        if float(nd.min()) < 0.5:
+        if float(nd[vote].min()) < 0.5:
             continue
         pr = Prim(FREE, Pd.mean(axis=0), n0 if nn > 1e-9 else Nd.mean(axis=0), 0.0, 0.0, 0.0, float(np.sqrt(np.mean(dv**2))))
         pr.free = S
@@ -21989,7 +21999,9 @@ def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float
         G = [i for i in groups[g] if i not in taken]
         # (one piece: a facet the points reach across the part isn't the pick)
         G = largest_component(G, topo.adj) if G else []
-        G = _hint_holes(topo, G, taken) if G else []
+        # (a hole that is another hint's face stays that hint's: test17's ring of 1,682 facets, once its patches
+        # held, took the cone and cylinders of three hints inside it and they never became faces)
+        G = _hint_holes(topo, G, taken | {i for k, F in groups.items() if k != g for i in F}) if G else []
         tag = f"Hand fix {g + 1} ({h.kind}{', ' + h.label if h.label else ''})"
         # ⚠️ A COARSE CYLINDER IS THREE FACETS. A hint of tools/contours.py's (max_dev set) names a face it read off
         # the mesh, every triangle of it: test9's 35 cylinders r 250-400 mm in three strips of two triangles,
@@ -22276,6 +22288,13 @@ def run_phase(
                         if eng.convert(Q, strict_hole=is_b)[0]:
                             n_p += 1
                         Q.note = (Q.note + " · " if Q.note else "") + "piece of a surface going round"
+                    # (a hand fix's surface in pieces is still that fix, built if all of them are: test17's r 25.2 bore,
+                    # a hint of 571 facets closed with one ring, went in as 8 pieces and was reported rejected)
+                    if getattr(R, "forced", None) is not None:
+                        for Q in parts:
+                            Q.forced = R.forced
+                        if n_p == len(parts):
+                            R.superseded = True
                     split_parts.extend(parts)
                     Log.debug(f"  {R.label()} in {len(parts)} pieces around the axis: {n_p} converted")
             # ⚠️ "amid tessellated facets" depends on WHEN you look: if the
@@ -22309,7 +22328,7 @@ def run_phase(
     # (one line per hand fix: a ring cut in two is one fix, built if all its pieces are)
     by_hint: Dict[int, List[Region]] = defaultdict(list)
     for R in regions:
-        if getattr(R, "forced", None) is not None:
+        if getattr(R, "forced", None) is not None and not getattr(R, "superseded", False):
             by_hint[HINTS.index(R.forced)].append(R)
     for g, Rs in sorted(by_hint.items()):
         h = HINTS[g]
