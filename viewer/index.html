@@ -633,7 +633,7 @@ const S = {
   isolate: null, hover: -1, job: null, fitted: null,
   // hand fixes: on = picking mode; sel = faces picked (of the STEP shown);
   // groups = the input's hints file; mark = face -> type of a group not built yet
-  fix: { on: false, sel: new Set(), label: "", groups: [], path: null, mark: new Map(), results: {} },
+  fix: { on: false, sel: new Set(), label: "", groups: [], path: null, mark: new Map(), results: {}, ctr: [], pts: null },
   // a STEP opened as the input: the mesh it was converted from, if it's beside it
   mesh: null,
 };
@@ -1334,10 +1334,47 @@ function setHints(st) {
   repaintOutput();
   updateCmd();
 }
+// The contours hints of the last --contours run (<out>.contours.json, after the hand fixes in it) with their outcome:
+// refit.py numbers them all in its "Hand fix N" lines
+async function loadCtrHints(out, res) {
+  try {
+    const r = await fetch("/api/text?path=" + encodeURIComponent(out.replace(/\.[^.\\/]+$/, "") + ".contours.json"));
+    if (!r.ok) return [];
+    const gs = (JSON.parse(await r.text()).groups || []).map((g, k) => ({ ...g, res: res[k + 1] }));
+    // (the refused first: those are the ones to look at)
+    return gs.filter((g) => /^contours/.test(g.label || "")).sort((a, b) => (a.res?.ok ? 1 : 0) - (b.res?.ok ? 1 : 0));
+  } catch { return []; }
+}
+// a contours hint's triangles (their centres) lit on the output: green built, orange refused
+function markCtr(g) {
+  if (S.fix.pts) { S.fix.pts.parent?.remove(S.fix.pts); S.fix.pts.geometry.dispose(); S.fix.pts.material.dispose(); S.fix.pts = null; }
+  const m = S.models.output;
+  if (!g || !m || !g.points?.length) return;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(g.points.flat(), 3));
+  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: g.res?.ok ? 0x3ccf6e : 0xff8a3d, size: 4, sizeAttenuation: false, depthTest: false }));
+  pts.renderOrder = 3;
+  m.group.add(pts);
+  S.fix.pts = pts;
+}
+function ctrRows() {
+  const cs = S.fix.ctr || [];
+  if (!cs.length) return "";
+  const ok = cs.filter((g) => g.res?.ok).length;
+  return `<div class="muted small" style="margin:8px 0 4px">Contours hints: ${ok} of ${cs.length} built · hover one to see it</div>` +
+    cs.map((g, c) => {
+      const st = g.res ? `<span class="st ${g.res.ok ? "ok" : "no"}">${g.res.ok ? "built ✓" : "refused"}</span>` : `<span class="st">not tried</span>`;
+      const tip = `${g.label}${g.res ? ": " + g.res.text : ""}`;
+      return `<div class="fixrow ctr" data-c="${c}" title="${escapeHtml(tip)}"><span class="swatch" style="background:${FIX_COLORS[g.surface?.kind] || FIX_COLORS[g.type] || FIX_COLORS.auto}"></span>` +
+        `<span class="lb"><b>${FIX_NAMES[g.surface?.kind] || FIX_NAMES[g.type] || g.type}</b> · ${g.points?.length || 0} triangles${g.res && !g.res.ok ? " · " + escapeHtml(g.res.text) : ""}</span>${st}</div>`;
+    }).join("");
+}
 function renderFixes() {
   const box = $("#fixlist");
-  $("#fixes").classList.toggle("show", !!(S.input && /\.stl$/i.test(S.input)) && (S.fix.groups.length > 0 || fixable()));
-  if (!S.fix.groups.length) {
+  $("#fixes").classList.toggle("show", !!(S.input && /\.stl$/i.test(S.input)) && (S.fix.groups.length > 0 || fixable() || !!S.fix.ctr?.length));
+  if (!S.fix.groups.length && S.fix.ctr?.length) {
+    box.innerHTML = ctrRows();
+  } else if (!S.fix.groups.length) {
     box.innerHTML = `<div class="muted small">${fixable() ? "None yet. <b>Fix faces</b> (E), click a face that came out in pieces, choose what it is, then Build." : "Convert first, or open the STEP beside it: the faces are picked on the STEP."}</div>`;
   } else {
     box.innerHTML = S.fix.groups.map((g, k) => {
@@ -1347,9 +1384,14 @@ function renderFixes() {
         : `<span class="st">${nf === 1 ? "built" : "pending"}</span>`;
       return `<div class="fixrow" data-k="${k}" title="${escapeHtml(g.label || "")}"><span class="swatch" style="background:${FIX_COLORS[g.type] || FIX_COLORS.auto}"></span>` +
         `<span class="lb"><b>${FIX_NAMES[g.type] || g.type}</b> · ${escapeHtml((g.label || "").replace(/^.*? → /, "") || `${g.n} triangles`)}</span>${st}<span class="del" title="Remove this fix">✕</span></div>`;
-    }).join("");
+    }).join("") + ctrRows();
   }
-  box.querySelectorAll(".fixrow").forEach((row) => {
+  box.querySelectorAll(".fixrow.ctr").forEach((row) => {
+    const g = S.fix.ctr[+row.dataset.c];
+    row.addEventListener("mouseenter", () => markCtr(g));
+    row.addEventListener("mouseleave", () => markCtr(null));
+  });
+  box.querySelectorAll(".fixrow:not(.ctr)").forEach((row) => {
     const k = +row.dataset.k;
     row.querySelector(".del").addEventListener("click", async () => {
       try { setHints(await api("/api/hints/remove", { input: S.input, output: S.paths.output, index: k })); delete S.fix.results[k + 1]; renderFixes(); }
@@ -1371,6 +1413,8 @@ function renderFixes() {
 }
 async function refreshHints() {
   S.fix.results = {};
+  S.fix.ctr = [];
+  markCtr(null);
   if (!S.input || !/\.stl$/i.test(S.input)) { setHints({ groups: [] }); return; }
   try {
     const out = S.paths.output ? `&output=${encodeURIComponent(S.paths.output)}` : "";
@@ -2148,10 +2192,11 @@ async function poll() {
       await loadTab("output", true, true);
       await refreshHints();
       S.fix.results = job.fixres;
+      S.fix.ctr = job.contours ? await loadCtrHints(st.output, job.fixres) : [];
       const nf = Object.keys(job.fixres).length;
       if (nf) {
         const ok = Object.values(job.fixres).filter((r) => r.ok).length;
-        fixTag(`${job.contours ? "Hints (hand fixes and contours)" : "Hand fixes"}: <span class="hl">${ok} of ${nf} built</span>` + (ok < nf ? " · the others are back as they were (see the log)" : ""), 9000);
+        fixTag(`${job.contours ? "Hints (hand fixes and contours)" : "Hand fixes"}: <span class="hl">${ok} of ${nf} built</span>` + (ok < nf ? " · the others are back as they were (see the list)" : ""), 9000);
       }
     }
   }

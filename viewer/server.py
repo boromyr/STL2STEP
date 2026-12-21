@@ -1109,7 +1109,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, contours_bytes(p, cad), "application/octet-stream")
             if u.path == "/api/text":
                 p = resolve(q.get("path"))
-                if not p.lower().endswith(".txt") or not os.path.isfile(p):
+                if not p.lower().endswith((".txt", ".contours.json")) or not os.path.isfile(p):
                     return self._send(404, {"error": "not found"})
                 with open(p, "r", encoding="utf-8", errors="replace") as f:
                     return self._send(200, f.read(), "text/plain; charset=utf-8")

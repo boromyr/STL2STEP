@@ -109,7 +109,7 @@ ABSORB_TRIS, ABSORB_FRAC = 3, 0.25  # a face of fewer triangles joins its neighb
 FIT_TOL = 5e-3                  # mm: two faces next to each other are one surface if all their vertices are this close to it
 PLANE_NANG = 0.1                # ... a plane: and each face's mean normal within this many degrees of the plane's
 AXIAL_TRIS = 4                  # ... a cylinder or cone: and each face of this many triangles at least
-ROUND_PASSES = 4                # merge_fitted(): tori and spheres again while faces join, this many times at most
+ROUND_PASSES = 4               # merge_fitted(): tori and spheres again while faces join, this many times at most
 GROW_ANG, GROW_OFF = 10.0, 0.05  # grow_axial(): a neighbour's triangles turn from the surface by this many degrees at
                                 #   most - all but this share of its area
 SMALL_TOL, SMALL_FOLD, SMALL_VERTS = 1e-3, 5.0, 8   # ... small faces together on one cylinder or cone: mm, degrees, vertices
@@ -153,6 +153,10 @@ ENCLOSED_SHARE, ENCLOSED_AREA, ENCLOSED_ANG = 0.5, 1e-2, 1.0  # absorb_enclosed(
                                 #   one face, this fraction of its area at most, turning less (degrees, mean by length)
 ENCLOSED_FREE, ENCLOSED_EXACT, ENCLOSED_TRIS = 0.1, 1e-3, 50  # ... or this fraction, if on no surface within this
                                 #   (mm) and of this many triangles at most
+BAND_TRIS, BAND_HOST, BAND_EXACT, BAND_SLIVER = 20, 50, 1e-4, 0.05  # absorb_bands(): faces of fewer triangles, joined
+                                #   with each other across any edge, go to a neighbour of this many triangles at least
+                                #   whose own surface holds all their vertices within this (mm) - if they aren't flat,
+                                #   or are slivers no higher than this fraction of the neighbour's median side
 STAIR_TURN, STAIR_SHARE = 20.0, 0.3  # merge_stairs(): border vertices turning this many degrees, each the other way
                                 #   from the next, on this share of the border (0.2: test12 -1 face whole; 0.15: test14
                                 #   -0.3% area whole)
@@ -1231,6 +1235,239 @@ def absorb_enclosed(m, lab, share=ENCLOSED_SHARE, area=ENCLOSED_AREA, ang=ENCLOS
         if r != l:
             lab[lab == l] = r
     return lab
+
+def absorb_bands(m, lab, small=BAND_TRIS, host=BAND_HOST, exact=BAND_EXACT, sliver=BAND_SLIVER):
+    """
+    A band of needles on one exact surface, cut into crumbs by its own facets. Where BRepMesh thins a round out
+    (synthetic p25: an r 0.8 rim torus, 3-degree columns of needles along the tangent line with the top plane) the
+    facets turn 27-42 degrees from each other while every vertex lies on the torus within 1e-6: every edge in the
+    band is sharp, so nothing merges across it, and 300 crumbs of 1-20 triangles stayed. The faces of fewer than
+    `small` triangles are joined with each other across ANY edge; such a group goes to a neighbour of `host`
+    triangles at least whose own surface (plane, cylinder, cone, torus or sphere, fitted on it alone within `exact`)
+    holds all the group's vertices within `exact` too. ⚠️ NOT A FLAT POLYGON ON ITS RIM: a disc triangulated without
+    inner vertices has all of them on the circle its round starts from - so the group must not fit a plane within
+    `exact`, unless its triangles are slivers (no higher than `sliver` times the neighbour's median side), whose own
+    normal means nothing.
+    """
+    lab = lab.copy()
+    P = m.topo.vpos
+    a, b = m.ef[:, 0], m.ef[:, 1]
+    mem = defaultdict(list)
+    for i, l in enumerate(lab.tolist()):
+        mem[l].append(i)
+    tiny = {l for l, ts in mem.items() if len(ts) < small}
+    if not tiny:
+        return lab
+    par = {l: l for l in tiny}
+
+    def root(x):
+        while par[x] != x:
+            par[x] = par[par[x]]
+            x = par[x]
+        return x
+    nbs = defaultdict(set)
+    for k in np.nonzero(lab[a] != lab[b])[0]:
+        la, lb = int(lab[a[k]]), int(lab[b[k]])
+        if la in tiny and lb in tiny:
+            par[root(la)] = root(lb)
+        nbs[la].add(lb)
+        nbs[lb].add(la)
+    groups = defaultdict(list)
+    for l in tiny:
+        groups[root(l)].append(l)
+    surf = {}
+
+    def surface(h):
+        """the distance function of h's own surface within `exact`, or None"""
+        if h not in surf:
+            ts = np.array(mem[h])
+            V = P[np.unique(m.tv[ts])]
+            best = (exact, None)
+            for d, f in _surfaces(m, ts):
+                if d < best[0]:
+                    best = (d, f)
+            if best[1] is None:
+                p = _exact_round(m, ts, exact, _nb_axes(m, mem, nbs, h, exact))
+                if p is not None:
+                    best = (0.0, lambda X, p=p: np.abs(p.dist(X)))
+            surf[h] = best[1]
+        return surf[h]
+    h_tri = 2.0 * m.area / np.maximum(m.lmax, 1e-12)
+    owner = {}      # tiny face -> the host it went to
+    sag = {}        # host -> how far its own facets' middles stand off its surface
+
+    def place(g):
+        """the faces g, together, to a host that holds them; True if they went"""
+        ts = np.array([i for l in g for i in mem[l]])
+        V = P[np.unique(m.tv[ts])]
+        hosts = sorted({owner.get(x, x) for l in g for x in nbs[l]} - set(g), key=lambda x: -len(mem[x]))
+        hosts = [x for x in hosts if x not in tiny and len(mem[x]) >= host]
+        if not hosts:
+            return False
+        ctr = V.mean(axis=0)
+        flat = len(V) < 4 or float(np.abs((V - ctr) @ np.linalg.svd(V - ctr, full_matrices=False)[2][2]).max()) < exact
+        for x in hosts:
+            f = surface(x)
+            if f is None or float(f(V).max()) >= exact:
+                continue
+            if flat and float(h_tri[ts].max()) > sliver * float(np.median(m.size[mem[x]])):
+                continue
+            # ⚠️ ...NOR A FACE WITH NO VERTEX INSIDE. On a coarse mesh a true small face has all its vertices on its
+            # border, so on its neighbour's surface too: p06's crossed holes, 59 walls and strips of 1-19 triangles
+            # into the cylinders around them, 68 -> 9 faces, 98 -> 36% of the area whole. Their middles stand off it;
+            # the needles' middles no further than the host's own facets' (its chords' sag).
+            if x not in sag:
+                sag[x] = float(f(m.cent[np.asarray(mem[x])]).max())
+            if float(f(m.cent[ts]).max()) > 1.5 * sag[x] + exact:
+                continue
+            lab[ts] = x
+            for l in g:
+                owner[l] = x
+            return True
+        return False
+    # (a group that mixes two surfaces' needles - the tangent line's - fails whole: then face by face, until none
+    # moves, each now beside the hosts its neighbours went to)
+    left = []
+    for g in groups.values():
+        if not place(g):
+            left += [l for l in g]
+    moved = True
+    while moved and left:
+        moved = False
+        for l in list(left):
+            if place([l]):
+                left.remove(l)
+                moved = True
+    # ⚠️ ...AND THE PIECES OF THE ROUND THE BAND PARTED ARE ONE FACE. p25's top rim torus came out in four faces of
+    # 3573, 1361, 92 and 92 triangles, all on it within 1.3e-6: merge_fitted's "round" turns them away, the needles
+    # turning from it over 5% of the area. Two neighbours of `host` triangles at least, neither flat nor on a plane,
+    # cylinder or cone within `exact`, join if one torus or sphere holds all their vertices within `exact`.
+    mem = defaultdict(list)
+    for i, l in enumerate(lab.tolist()):
+        mem[l].append(i)
+    big = {l for l, ts in mem.items() if len(ts) >= host}
+    nbs = defaultdict(set)
+    pairs = set()
+    for k in np.nonzero(lab[a] != lab[b])[0]:
+        la, lb = int(lab[a[k]]), int(lab[b[k]])
+        nbs[la].add(lb)
+        nbs[lb].add(la)
+        if la in big and lb in big:
+            pairs.add((min(la, lb), max(la, lb)))
+    rnd, axes = {}, {}
+
+    def round_face(x):
+        if x not in rnd:
+            ts = np.array(mem[x])
+            V = P[np.unique(m.tv[ts])]
+            ctr = V.mean(axis=0)
+            axes[x] = _nb_axes(m, mem, nbs, x, exact)
+            if float(np.abs((V - ctr) @ np.linalg.svd(V - ctr, full_matrices=False)[2][2]).max()) < exact or \
+                    min(d for d, _ in _surfaces(m, ts)) < exact:
+                rnd[x] = None
+            else:
+                rnd[x] = _exact_round(m, ts, exact, axes[x])
+        return rnd[x]
+    par = {}
+
+    def top(x):
+        while par.get(x, x) != x:
+            x = par[x]
+        return x
+    for la, lb in sorted(pairs, key=lambda t: -len(mem[t[0]]) - len(mem[t[1]])):
+        ra, rb = top(la), top(lb)
+        if ra == rb or round_face(la) is None or round_face(lb) is None:
+            continue
+        ts = np.array(sorted(set(mem[ra]) | set(mem[rb])))
+        if _exact_round(m, ts, exact, axes[la] + axes[lb]) is None:
+            continue
+        par[ra] = rb
+        mem[rb] = ts.tolist()
+    if par:
+        lab = np.array([top(int(l)) for l in lab.tolist()])
+    return lab
+
+
+def _nb_axes(m, mem, nbs, x, exact):
+    """the axes the faces around face x give a torus on x: a cylinder's or cone's (direction, point) and a plane's
+    normal (direction, None) - each one's own surface within `exact`"""
+    P = m.topo.vpos
+    out = []
+    for y in nbs.get(x, ()):
+        ts = np.asarray(mem[y])
+        if len(ts) < AXIAL_TRIS:
+            continue
+        for d, f in _surfaces(m, ts):
+            if d >= exact:
+                continue
+            p = getattr(f, "prim", None)
+            if p is not None and getattr(p, "axis", None) is not None:
+                out.append((np.asarray(p.axis, float), np.asarray(p.center, float)))
+            elif p is None:
+                V = P[np.unique(m.tv[ts])]
+                out.append((np.linalg.svd(V - V.mean(axis=0), full_matrices=False)[2][2], None))
+    return out
+
+
+def _exact_round(m, ts, exact, axes=()):
+    """
+    The torus or sphere that holds all the vertices of the triangles ts within `exact` (mm), or None - fitted straight
+    on them, without _round_prim's check of the facets: absorb_bands looks for the needles turning 30 degrees from it.
+    The axis read off the normals with the slivers weighed down, as _axial_fit does, then scanned - and then the axes
+    of the faces around (`axes`, _nb_axes): a CAD round is coaxial with the cylinder or cone it runs along, or turns
+    about the normal of the plane it is tangent to. p25's top rim torus is needles only (triangle quality 0.09-0.3):
+    no axis off its normals at all, while its cylinder r 30 next to it gives it within 1.4e-6.
+    """
+    ts = np.asarray(ts)
+    memo = m.__dict__.setdefault("_round_memo", {})
+    key = (float(exact), ts.tobytes(), len(axes))
+    if key in memo:
+        return memo[key]
+    P = m.topo.vpos
+    V = P[np.unique(m.tv[ts])]
+    T = P[m.tv[ts]]
+    e2 = sum(np.einsum("ij,ij->i", T[:, i] - T[:, j], T[:, i] - T[:, j]) for i, j in ((0, 1), (1, 2), (2, 0)))
+    q = np.clip(4.0 * math.sqrt(3.0) * m.area[ts] / np.maximum(e2, 1e-300), 0.0, 1.0)
+    Wq = m.area[ts] * q * q
+    if Wq.sum() <= 1e-12 * max(m.area[ts].sum(), 1e-300):
+        Wq = m.area[ts]
+
+    def on_axis(ax):
+        a_, c_ = ax
+        a_ = a_ / max(np.linalg.norm(a_), 1e-300)
+        if c_ is None:      # (a plane's normal: the axis through the centre of the vertices' circles across it)
+            u_ = np.cross(a_, [1.0, 0.0, 0.0] if abs(a_[0]) < 0.9 else [0.0, 1.0, 0.0])
+            u_ /= np.linalg.norm(u_)
+            w_ = np.cross(a_, u_)
+            try:
+                cx, cy, _ = R.taubin_circle(V @ u_, V @ w_)
+            except Exception:
+                return []
+            c_ = cx * u_ + cy * w_
+        return [R._torus_on_axis(V, (a_, np.asarray(c_, float)))]
+    out = None
+    fits = [lambda: [R.fit_torus(m.cent[ts], m.N[ts], Wq)], lambda: [R.fit_sphere(V)],
+            lambda: list(_torus_scan(m.cent[ts], m.N[ts], Wq, V))]
+    fits += [lambda ax=ax: on_axis(ax) for ax in axes]
+    for f_ in fits:
+        try:
+            ps = f_()
+        except Exception:
+            continue
+        for p in ps:
+            try:
+                p = R.lm_refine(p, V, stall=True) if p is not None else None
+                d = np.abs(p.dist(V)) if p is not None else None
+            except Exception:
+                d = None
+            if d is not None and np.isfinite(d).all() and float(d.max()) < exact:
+                out = p
+                break
+        if out is not None:
+            break
+    memo[key] = out
+    return out
+
 
 def merge_fitted(m, lab, kind, tol=FIT_TOL, only=None, around=True):
     """
@@ -2513,6 +2750,7 @@ def extract(m):
     lab = settle_borders(m, lab)
     lab = absorb_crumbs(m, lab)
     lab = absorb_enclosed(m, lab)
+    lab = absorb_bands(m, lab)
     lab = merge_stairs(m, lab)
     lab = merge_copies(m, lab)
     lab = smooth_teeth(m, lab)
@@ -2920,6 +3158,28 @@ class Contours:
         groups = defaultdict(list)
         for i, l in enumerate(lab.tolist()):
             groups[l].append(i)
+        nbs = defaultdict(set)
+        a_, b_ = m.ef[:, 0], m.ef[:, 1]
+        for k in np.nonzero(lab[a_] != lab[b_])[0]:
+            nbs[int(lab[a_[k]])].add(int(lab[b_[k]])); nbs[int(lab[b_[k]])].add(int(lab[a_[k]]))
+
+        def round_hint(l, g):
+            """⚠️ A WHOLE ROUND THE CONVERSION CUT: the face one torus or sphere holds within BAND_EXACT (its axis also
+            from the faces around - _exact_round), as one hint with that surface for refit to start from. p25's rim
+            tori, needles whose normals give refit no axis: hinted "freeform" piece by piece, they came back B-splines
+            or nothing"""
+            if len(g) < BAND_HOST:
+                return None
+            p = _exact_round(m, g, BAND_EXACT, _nb_axes(m, groups, nbs, l, BAND_EXACT))
+            if p is None:
+                return None
+            if p.kind == R.TORUS:
+                s = dict(kind="torus", center=np.asarray(p.center, float).tolist(), axis=np.asarray(p.axis, float).tolist(),
+                         r0=float(p.r0), r1=float(p.r1))
+            else:
+                s = dict(kind="sphere", center=np.asarray(p.center, float).tolist(), r0=float(p.r0))
+            return dict(type="auto", label=f"contours face {l}", points=self.cents[g].tolist(), areas=self.areas[g].tolist(),
+                        max_dev=HINT_DEV, surface=s)
         for l, ts in groups.items():
             ts = np.asarray(ts)
             # (within FIT_TOL as any hint: test9's rim, 5 triangles on a cone within 2.3e-3 cut in 4 flats)
@@ -2953,6 +3213,10 @@ class Contours:
             s = _surfaces(m, ts, scan=True)
             kind = "plane" if s[0][0] < FIT_TOL else "auto" if len(s) > 1 and s[1][0] < FIT_TOL else None
             if kind is None:
+                h = round_hint(l, ts)
+                if h is not None:
+                    out.append(h)
+                    continue
                 # ⚠️ ...BUT A FREE-FORM FACE IN FREE-FORM PIECES IS CUT, HOWEVER FEW: test9's chamfer and blend
                 # patches came in 2-12 B-spline pieces, its coarse blends (6-60 triangles, 25-90 mm2) in planes
                 # of a facet or two - 840 mm2, no hint. The conversion's own patches and flats, not the analytic

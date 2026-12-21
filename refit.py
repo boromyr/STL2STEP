@@ -1634,6 +1634,7 @@ def analyze_mesh(P, T, eps: Optional[float] = None) -> Optional[dict]:
 
 # share of the area in noisy zones above which the roughness is read in them
 NOISY_ZONE_MIN = 0.15
+CRUMB_TRIS = 12  # Segmenter._adopt_crumbs: a group of this many facets at most goes to the neighbour whose surface holds it
 
 
 def _flattest_quarter(off, w) -> float:
@@ -5813,6 +5814,122 @@ def lscm_uv(P: np.ndarray, T: np.ndarray) -> Optional[np.ndarray]:
     return UV
 
 
+def _rim_arcs(P: np.ndarray, T: np.ndarray, Nrep: np.ndarray, data: np.ndarray, tol: float):
+    """
+    ⚠️ A PATCH'S BORDER IS AN ARC, NOT ITS CHORDS. test18's leg patches end on
+    the r 16 rim (a plane cut), their border vertices 0.69 mm apart: fitted
+    through the vertices only, the B-spline followed the chords there (sag
+    3.7e-3) and swung past them, 4.9-9.1e-3 off the exact circle snap_arcs
+    put on it, over the 2e-3 its pcurve may stand off: five polylines. Here
+    the arc between two border vertices, from the circles through them and
+    their neighbours along the border (both, averaged; the one on the
+    smooth side at a corner, over 20 degrees; none where it is straight), gives its midpoint as
+    one more data point, placed in the layout by extending the border
+    facet's own (barycentric, so the patch needn't stretch). (X, N, tri,
+    bary): points, normals, border facet and its weights - or None.
+    """
+    D = np.asarray(data, bool)
+    E = np.r_[T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]]
+    tri = np.r_[np.arange(len(T)), np.arange(len(T)), np.arange(len(T))]
+    key = np.sort(E, axis=1)
+    _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    inv = np.asarray(inv).ravel()
+    one = np.nonzero(cnt[inv] == 1)[0]
+    if len(one) < 3:
+        return None
+    nb = defaultdict(list)
+    for k in one:
+        a, b = int(E[k, 0]), int(E[k, 1])
+        nb[a].append(b)
+        nb[b].append(a)
+
+    FR = (0.25, 0.5, 0.75)
+
+    def arc_mid(x, y, z):
+        # the points at FR of the arc x-y on the circle through x, y, z (None if straight)
+        u, w = x - z, y - z
+        c_ = np.cross(u, w)
+        cc = float(c_ @ c_)
+        if cc <= 1e-24:
+            return None
+        o = z + np.cross(float(u @ u) * w - float(w @ w) * u, c_) / (2.0 * cc)
+        r = float(np.linalg.norm(x - o))
+        out = []
+        for f_ in FR:
+            d = (1.0 - f_) * x + f_ * y - o
+            dn = float(np.linalg.norm(d))
+            if dn <= 1e-12:
+                return None
+            out.append(o + d * (r / dn))
+        return np.array(out)
+
+    def circ(x, y, z):
+        # (centre, radius) of the circle through x, y, z (None if straight)
+        u, w = x - z, y - z
+        c_ = np.cross(u, w)
+        cc = float(c_ @ c_)
+        if cc <= 1e-24:
+            return None
+        o = z + np.cross(float(u @ u) * w - float(w @ w) * u, c_) / (2.0 * cc)
+        return o, float(np.linalg.norm(x - o))
+
+    def turn(a, b, c):
+        u, w = P[b] - P[a], P[c] - P[b]
+        return float(u @ w) / max(float(np.linalg.norm(u) * np.linalg.norm(w)), 1e-300)
+
+    ct = math.cos(math.radians(20.0))
+    X, Nn, TR, BA = [], [], [], []
+    for k in one:
+        a, b = int(E[k, 0]), int(E[k, 1])
+        if not (D[a] and D[b]) or len(nb[a]) != 2 or len(nb[b]) != 2:
+            continue
+        p_ = nb[a][0] if nb[a][1] == b else nb[a][1]
+        n_ = nb[b][0] if nb[b][1] == a else nb[b][1]
+        # (at the end of a smooth stretch - a corner on one side - the circle from the other side alone: the
+        # last chord before test18's leg patches turn up the leg was 3.6-7.3e-3 off, and the whole arc polylines)
+        ms = [arc_mid(P[a], P[b], P[q]) for q, ok in ((p_, p_ != b and turn(p_, a, b) >= ct), (n_, n_ != a and turn(a, b, n_) >= ct)) if ok]
+        ms = [q for q in ms if q is not None]
+        if not ms:
+            continue
+        if len(ms) == 1:
+            # (one side alone has no second circle to agree with: the arc must carry on past the vertex on that
+            # side - the circle one step further along has the same centre - or a staircase next to a corner
+            # passes for one: on test18 a straight border along a plane came out a r 2400 "circle" 0.04 mm off
+            # its patch)
+            q, o_ = (p_, a) if (p_ != b and turn(p_, a, b) >= ct) else (n_, b)
+            qq = nb[q][0] if nb[q][1] == o_ else nb[q][1]
+            c1 = circ(P[q], P[a], P[b])
+            c2 = circ(P[qq], P[q], P[o_]) if qq not in (a, b) and len(nb[q]) == 2 else None
+            if c1 is None or c2 is None or float(np.linalg.norm(c1[0] - c2[0])) > 0.05 * c1[1] or abs(c1[1] - c2[1]) > 0.05 * c1[1]:
+                continue
+        m = np.mean(ms, axis=0)
+        L = float(np.linalg.norm(P[b] - P[a]))
+        sag = float(np.linalg.norm(m[len(FR) // 2] - 0.5 * (P[a] + P[b])))
+        if sag < 0.1 * tol or sag > 0.25 * L:
+            continue
+        # (the two circles agree, or it is no arc: a border along the facets' staircase - a contours face cut
+        # across a mesh's rows - turns one way, then the other, and its circles fall on either side; on test18
+        # four patches went 0.09-0.16 mm off their facets, refused)
+        if len(ms) == 2 and float(np.linalg.norm(ms[0][len(FR) // 2] - ms[1][len(FR) // 2])) > 0.3 * sag + 0.5 * tol:
+            continue
+        t = int(tri[k])
+        c = [int(v) for v in T[t] if v != a and v != b][0]
+        A = np.c_[P[b] - P[a], P[c] - P[a]]
+        nv = Nrep[a] + Nrep[b]
+        nv = nv / max(float(np.linalg.norm(nv)), 1e-300)
+        # (its midpoint alone: three points per arc - quarters too - weighed the border so much that three
+        # of test18's patches went 0.09-0.16 mm off their facets)
+        for q in m:
+            st = np.linalg.lstsq(A, q - P[a], rcond=None)[0]
+            X.append(q)
+            Nn.append(nv)
+            TR.append([a, b, c])
+            BA.append([1.0 - st[0] - st[1], float(st[0]), float(st[1])])
+    if not X:
+        return None
+    return np.array(X), np.array(Nn), np.array(TR, int), np.array(BA)
+
+
 def fit_fill(
     P: np.ndarray,
     T: np.ndarray,
@@ -5823,6 +5940,7 @@ def fit_fill(
     check_tol: float,
     max_poles: int = 1600,
     chords: bool = False,
+    rim_arcs: bool = False,
 ) -> Optional[Prim]:
     """
     ⚠️ BETWEEN THE ROUNDS THERE ARE PATCHES NO QUADRIC AND NO HEIGHT FIELD
@@ -5849,6 +5967,18 @@ def fit_fill(
 
     if len(P) < 5 or int(np.count_nonzero(data)) < 5:
         return None
+    # (a patch asked for by hand: fitted to the arcs of its border too - _rim_arcs)
+    rim = _rim_arcs(P, T, Nrep, data, tol) if rim_arcs else None
+    if rim is not None:
+        Pa_, Na_ = np.vstack([P, rim[0]]), np.vstack([Nrep, rim[1]])
+        Da_ = np.r_[np.asarray(data, bool), np.ones(len(rim[0]), bool)]
+
+    def _rx(UV_):
+        return (Pa_, T, Na_, Da_) if rim is not None else (P, T, Nrep, data)
+
+    def _ru(UV_):
+        return np.vstack([UV_, np.einsum("nk,nkd->nd", rim[3], UV_[rim[2]])]) if rim is not None else UV_
+
     n0 = Nrep.mean(axis=0)
     nn = float(np.linalg.norm(n0))
     UV = None
@@ -5866,7 +5996,7 @@ def fit_fill(
     if UV is None:
         return None
     UV_conf = None if flat else UV
-    pr, thin = _fill_on(P, T, Nrep, data, tol, check, check_tol, max_poles, UV, n0, nn)
+    pr, thin = _fill_on(*_rx(UV), tol, check, check_tol, max_poles, _ru(UV), n0, nn)
     # ⚠️ A STRIP FLATTENED ONTO ITS MEAN PLANE IS BENT IN IT. test18's leg
     # rounds come out of the seeds as strips of osculating cylinders (r 1.2
     # to 6, 20-80 degrees each) whose facets run 1.6 mm along the leg and
@@ -5876,7 +6006,7 @@ def fit_fill(
     if pr is None and flat and thin:
         UV = UV_conf = lscm_uv(P, T)
         if UV is not None:
-            pr, _ = _fill_on(P, T, Nrep, data, tol, check, check_tol, max_poles, UV, n0, nn)
+            pr, _ = _fill_on(*_rx(UV), tol, check, check_tol, max_poles, _ru(UV), n0, nn)
             flat = False
     # ⚠️ A CONFORMAL MAP JITTERS WHERE THE FACETS ARE SLIVERS. test17's
     # window bottoms are one round wrapped 180 degrees round the slot's end,
@@ -5897,7 +6027,7 @@ def fit_fill(
             # (0.42 between 0.5 and 0.35: test17's window bottom held at 54x27,
             # over the cap at 63x32; tried everywhere, a strip under another
             # window came out a face the file's readers can't mesh)
-            pr, _ = _fill_on(P, T, Nrep, data, tol, check, check_tol, max_poles, UVs, n0, nn, steps=(3.0, 2.0, 1.5, 1.0, 0.7, 0.5, 0.42, 0.35, 0.25))
+            pr, _ = _fill_on(*_rx(UVs), tol, check, check_tol, max_poles, _ru(UVs), n0, nn, steps=(3.0, 2.0, 1.5, 1.0, 0.7, 0.5, 0.42, 0.35, 0.25))
     # ⚠️ AND WHERE THE POINTS COME IN ROWS, THE FACETS BETWEEN THEM SAY WHERE
     # THE SURFACE IS. A CAD tessellates a round along a gently curved edge
     # in rows: the cross-section cut finely (0.07 mm on test18's r 1.2
@@ -5961,7 +6091,7 @@ def fit_fill(
             if UV_ is None:
                 continue
             if chords in ("rim", "force"):
-                pr = _fill_chords(P, T, Nrep, data, tol, check, check_tol, max_poles, UV_, n0, nn, steps=(3.0, 2.0, 1.5, 1.0, 0.7, 0.6, 0.5, 0.35, 0.25), pull=True)
+                pr = _fill_chords(*_rx(UV_), tol, check, check_tol, max_poles, _ru(UV_), n0, nn, steps=(3.0, 2.0, 1.5, 1.0, 0.7, 0.6, 0.5, 0.35, 0.25), pull=True)
             else:
                 pr = _fill_chords(P, T, Nrep, data, tol, check, check_tol, max_poles, UV_, n0, nn)
             if pr is not None:
@@ -11324,9 +11454,108 @@ class Segmenter:
         regions = self._small_rounds(regions)
         regions = self._rim_bands(regions)
         regions = self._close_free(regions)
+        regions = self._adopt_crumbs(regions)
         regions.sort(key=lambda R: -sum(topo.areas[i] for i in R.faces))
         Log.info(f"Seeds tried {tried:,} · curved regions found {len(regions)} · facets involved {sum(len(R.faces) for R in regions):,} / {nF:,}")
         return regions
+
+    def _adopt_crumbs(self, regions):
+        """
+        ⚠️ A CRUMB ON ITS NEIGHBOUR'S SURFACE IS ITS NEIGHBOUR'S. What every
+        pass above left: needle facets no region took (their normals are
+        noise, and growth reads normals), and regions of a few facets on a
+        surface of their own - test17 came out with 27 faces under 1 mm2,
+        single-triangle planes and an r 2.497 island inside a socket's
+        B-spline, every vertex on the neighbour's surface within 1e-3. A
+        group of CRUMB_TRIS facets at most goes to the analytic neighbour
+        whose surface holds every vertex within face_tol, with its boundary
+        still walkable. ⚠️ NOT TO A FREE-FORM ONE: one facet more on a
+        test12_foro B-spline made the next patch fail (230 -> 241 faces);
+        analytic hosts only, 224. ⚠️ NOR A GROUP WITH NO VERTEX INSIDE: on a coarse mesh a
+        true small face has all its vertices on its border, so on its
+        neighbour's surface too (contours' p06 crossed holes) - its middles
+        must stand off no further than the host's own facets' do.
+        """
+        topo = self.topo
+        owner = {i: k for k, R in enumerate(regions) for i in R.faces}
+        fset = [set(R.faces) for R in regions]
+        eng_like = types.SimpleNamespace(topo=topo)
+        is_ball = lambda p: getattr(p, "ball", None) is not None
+        sag = {}
+        def host_sag(b):
+            if b not in sag:
+                C = np.array([topo.cents[i] for i in fset[b]])
+                sag[b] = float(np.abs(regions[b].prim.dist(C)).max())
+            return sag[b]
+        groups = []
+        loose = {i for i in range(topo.nF) if i not in owner and len(topo.verts[i]) >= 3}
+        seen = set()
+        for i0 in sorted(loose):
+            if i0 in seen:
+                continue
+            G, todo = [], [i0]
+            seen.add(i0)
+            while todo:
+                i = todo.pop()
+                G.append(i)
+                for j in topo.adj[i]:
+                    if j in loose and j not in seen:
+                        seen.add(j)
+                        todo.append(j)
+            if len(G) <= CRUMB_TRIS:
+                groups.append((None, G))
+        groups += [(k, sorted(fset[k])) for k, R in enumerate(regions) if len(fset[k]) <= CRUMB_TRIS and not is_ball(R.prim)]
+        groups.sort(key=lambda g: sum(topo.areas[i] for i in g[1]))
+        alive = [True] * len(regions)
+        changed = set()
+        n = 0
+        for src, G in groups:
+            if src is not None and (not alive[src] or set(G) != fset[src]):
+                continue
+            cnt = defaultdict(int)
+            for i in G:
+                for j in topo.adj[i]:
+                    b = owner.get(j)
+                    if b is not None and b != src and alive[b]:
+                        cnt[b] += 1
+            for b in sorted(cnt, key=lambda b: (-cnt[b], -len(fset[b]))):
+                pb = regions[b].prim
+                if pb is None or pb.kind == FREE or len(fset[b]) < 3 * len(G):
+                    continue
+                try:
+                    if any(float(np.abs(pb.dist(topo.verts[i])).max()) > self.face_tol(pb, i) for i in G):
+                        continue
+                    if float(np.abs(pb.dist(np.array([topo.cents[i] for i in G]))).max()) > 1.5 * host_sag(b) + self.tol_fit:
+                        continue
+                except Exception:
+                    continue
+                U = fset[b] | set(G)
+                if Engine.region_loops(eng_like, sorted(U))[0] is None:
+                    continue
+                fset[b] = U
+                sag.pop(b, None)
+                for i in G:
+                    owner[i] = b
+                if src is not None:
+                    alive[src] = False
+                    fset[src] = set()
+                changed.add(b)
+                n += 1
+                break
+        if not n:
+            return regions
+        Log.debug(f"Crumbs adopted by the neighbour whose surface holds them: {n}")
+        out = []
+        for k, R0 in enumerate(regions):
+            if not alive[k]:
+                continue
+            if k in changed:
+                R = describe_region(R0.prim, topo, sorted(fset[k]))
+                R.fallback = R0.fallback
+                out.append(R)
+            else:
+                out.append(R0)
+        return out
 
     def _face_scale(self, i) -> float:
         """Face extent: median distance BETWEEN ALL its vertices.
@@ -21563,7 +21792,7 @@ class Hint:
     result: str = ""  # what it became, or why not
     areas: Optional[np.ndarray] = None  # each point's triangle area (files from the viewer)
     max_dev: Optional[float] = None  # edge tolerance ceilings its surface may stand off the vertices AND the facets (tools/contours.py)
-    surface: Optional["Prim"] = None  # the cylinder or cone tools/contours.py found holding its vertices (a start, see fit_hint)
+    surface: Optional["Prim"] = None  # the cylinder, cone, torus or sphere tools/contours.py found holding its vertices (a start, see fit_hint)
 
 
 def load_hints(path: str) -> List[Hint]:
@@ -21588,6 +21817,11 @@ def load_hints(path: str) -> List[Hint]:
                 if isinstance(s, dict) and s.get("kind") == "axial":
                     ax = np.asarray(s["axis"], float)
                     sf = Prim(AXIAL, np.asarray(s["center"], float), ax / np.linalg.norm(ax), float(s["r0"]), float(s.get("slope", 0.0)))
+                elif isinstance(s, dict) and s.get("kind") == "torus":
+                    ax = np.asarray(s["axis"], float)
+                    sf = Prim(TORUS, np.asarray(s["center"], float), ax / np.linalg.norm(ax), float(s["r0"]), 0.0, float(s["r1"]))
+                elif isinstance(s, dict) and s.get("kind") == "sphere":
+                    sf = Prim(SPHERE, np.asarray(s["center"], float), None, float(s["r0"]))
             except (KeyError, TypeError, ValueError, ZeroDivisionError):
                 sf = None
             out.append(Hint(kind, P, str(g.get("label", "") or ""), areas=A if len(A) == len(P) and np.all(np.isfinite(A)) else None,
@@ -21712,7 +21946,10 @@ def _hint_check_tol(tol: float) -> float:
     return 2.0 * (MESH_SAG if MESH_SAG is not None else tol) + 2.0 * tol
 
 
-def _hint_free(topo, G, tol: float, min_faces: int) -> Optional[Prim]:
+HINT_SPLITS = 2  # a free-form hint's piece that doesn't hold is cut in two again, this many times at most (see fit_hint)
+
+
+def _hint_free(topo, G, tol: float, min_faces: int, widen=(1.0, 3.0, 10.0, 30.0), arcs_cap: float = math.inf) -> Optional[Prim]:
     """One B-spline over the whole group, the tolerances widened step by step
     until one holds (the user asked for one patch: how far it stands off is
     reported, see apply_hints)."""
@@ -21721,10 +21958,33 @@ def _hint_free(topo, G, tol: float, min_faces: int) -> Optional[Prim]:
     if args is None:
         return None
     Pv, Tv, Nv, data, tol0, chk = args
-    ct = _hint_check_tol(tol)
-    for k in (1.0, 3.0, 10.0, 30.0):
+    # ⚠️ THE FACETS' INNER POINTS SAG AS FAR AS THE GROUP'S OWN CHORDS DO, NOT THE MESH'S. p20's variable round
+    # (r 1.5 -> 5, facets 0.5 mm) sags 0.027 at its chords where the mesh's flats hold 7e-4: the patch through the
+    # vertices was turned away at 2.8e-3, the one that came at ten times the tolerance followed the chords (8e-3
+    # off the CAD, its rim curves refused on it). 1.5 x _chord_sag, as fit_hint's cap allows past it.
+    ct = max(_hint_check_tol(tol), 1.5 * _chord_sag(topo, sorted(G)))
+    for k in widen:
         pr = fit_fill(Pv, Tv, Nv, data, k * tol0, chk, k * ct, chords="force")
         if pr is not None:
+            # ⚠️ ITS BORDER'S ARCS, ONLY IF THE FACETS DON'T PAY FOR THEM. Through its vertices alone a patch follows
+            # the chords of its border and swings past them (test18's r 16 rim: 4.9-9.1e-3 off the exact circle,
+            # past the 2e-3 a pcurve may stand off - five polylines); the arcs' midpoints as data (_rim_arcs) fix
+            # that, but taken always they moved which hints held at all (three patches 0.09-0.16 mm off their
+            # facets, others refused). A second fit, kept where it stands off its facets no worse than the first.
+            # (measured as apply_hints does - describe_region, vertices and facets: the vertices and the facets'
+            # sample points alone let through a patch that swung 0.09-0.12 mm off between them, refused there)
+            R1 = describe_region(pr, topo, sorted(G))
+            w1 = max(R1.max_res, R1.sag)
+            # ⚠️ ...AND ONLY ON A PATCH THAT HOLDS WITHOUT THEM (arcs_cap, the hint's cap in apply_hints). They mend
+            # a patch's border, they don't decide whether it holds: test9's letter rings (122 facets, 0.1 mm off, out
+            # as apply_hints wants them) came in at 8e-4 and their circles and cylinders went B-spline.
+            pr2 = fit_fill(Pv, Tv, Nv, data, k * tol0, chk, k * ct, chords="force", rim_arcs=True) if w1 <= arcs_cap else None
+            if pr2 is not None:
+                R2 = describe_region(pr2, topo, sorted(G))
+                w2 = max(R2.max_res, R2.sag)
+                Log.debug(f"  hint free: border arcs {'kept' if w2 <= 1.05 * w1 + 1e-6 else 'dropped'} ({len(G)} facets, x{k}: worst {w1:.1e} -> {w2:.1e})")
+                if w2 <= 1.05 * w1 + 1e-6:
+                    pr = pr2
             pr.fill = None
             pr.merged = None
             return pr
@@ -21885,7 +22145,7 @@ def _hint_halves(topo, G: List[int], min_faces: int) -> List[List[int]]:
 
 
 def fit_hint(kind: str, topo, G: List[int], tol: float, min_faces: int, allow_free: bool = True, near: Optional[float] = None,
-             surface: Optional[Prim] = None) -> List[Tuple[Prim, List[int]]]:
+             surface: Optional[Prim] = None, arcs_cap: float = math.inf) -> List[Tuple[Prim, List[int]]]:
     """
     The surfaces of a hand-fixed group of facets, of the type the user chose
     ("auto": the simplest quadric holding the vertices within twice the
@@ -21908,10 +22168,26 @@ def fit_hint(kind: str, topo, G: List[int], tol: float, min_faces: int, allow_fr
         return p
 
     def sheets(k_):
-        parts = _hint_halves(topo, G, min_faces) if _is_ring(topo, G) else [G]
+        # ⚠️ A HALF THAT DOESN'T HOLD IS CUT IN TWO AGAIN (HINT_SPLITS times at most). p24's round all along a
+        # closed spline outline (7,081 facets): one half held, the other - round the outline's tight end - not at
+        # 30 x the tolerance, and the whole hint went back to the seeds (51 faces, a mosaic). In quarters every
+        # piece held within 7.6e-3. A free-form patch only: a tube is one by construction.
+        ring = _is_ring(topo, G)
+        todo = [(F, 0) for F in (_hint_halves(topo, G, min_faces) if ring else [G])]
         out = []
-        for F in parts:
-            p = checked(_hint_tube(topo, F, tol) if k_ == "tube" else _hint_free(topo, F, tol, min_faces), F)
+        while todo:
+            F, depth = todo.pop(0)
+            # (cut before widening: a piece takes the 10 and 30 x tolerances only once it can't be cut further)
+            last = k_ != "freeform" or depth >= HINT_SPLITS
+            p = checked(_hint_tube(topo, F, tol) if k_ == "tube" else
+                        _hint_free(topo, F, tol, min_faces, (1.0, 3.0, 10.0, 30.0) if last or depth == 0 and not ring else (1.0, 3.0),
+                                   arcs_cap), F)
+            if p is None and not last:
+                sub = _hint_halves(topo, F, min_faces)
+                if sub:
+                    Log.debug(f"  hand fix: no {k_} holds {len(F)} of its {len(G)} facets: cut in {len(sub)}")
+                    todo += [(g, depth + 1) for g in sub]
+                    continue
             if p is None:
                 Log.debug(f"  hand fix: no {k_} holds {len(F)} of its {len(G)} facets")
                 return []
@@ -21968,6 +22244,94 @@ def fit_hint(kind: str, topo, G: List[int], tol: float, min_faces: int, allow_fr
     return [(p, G)] if p is not None else []
 
 
+def _simplest_left(prim: "Prim", topo, faces: List[int], tol_fit: float) -> "Prim":
+    """
+    ⚠️ WHAT A HAND FIX LEAVES OF A REGION GETS ITS TYPE REOPENED.
+    A hole wall in strips has its vertices on two circles only, and with the
+    first row of the rounds at both ends, four: test16's r 7 bore, R8.5 r1.5
+    rounds top and bottom, went to a seed as one "torus" R105.7 r99.0 exact
+    through all four rings. Once the rounds' hints took their rows, the wall
+    kept that barrel: vertices to 1.6e-5, its middle 0.37 mm inside the
+    bore. The surface was chosen for facets the region no longer has: the
+    simplest one (cylinder < cone < sphere < torus) that holds what is left
+    within the tolerance, its normals too, takes its place.
+    """
+    if prim.kind not in (AXIAL, SPHERE, TORUS) or len(faces) < 3:
+        return prim
+    P = np.vstack([topo.verts[i] for i in faces])
+    Nrep = np.vstack([np.tile(topo.norms[i], (len(topo.verts[i]), 1)) for i in faces])
+    N = np.array([topo.norms[i] for i in faces])
+    W = np.array([max(topo.areas[i], 1e-9) for i in faces])
+    try:
+        cands = rank_primitives(P, Nrep, N, W, max_ndev=15.0)
+    except Exception:
+        return prim
+    for c in sorted(cands, key=_rank):
+        if c.kind == PLANE or _rank(c) >= _rank(prim):
+            continue
+        try:
+            c = lm_refine(c, P, iters=12)
+            if c is None or float(np.abs(c.dist(P)).max()) > tol_fit or normal_deviation(c, P, Nrep) > 15.0:
+                continue
+        except Exception:
+            continue
+        Log.debug(f"  what a hand fix left of {prim.label()} ({len(faces)} facets) is a {c.label()}")
+        return c
+    return prim
+
+
+HINT_RIM_ROWS = 2  # rows of facets a contours free-form hint may take past its border (see _hint_rim)
+
+
+def _hint_rim(topo, pieces, Rs, busy: Set[int], tol_fit: float, min_faces: int, tag: str):
+    """
+    A contours hint's free-form pieces grown by the rows of facets just past the group whose vertices lie on them,
+    each piece fitted again over them; a piece whose new patch doesn't hold keeps what it had.
+
+    ⚠️ CONTOURS' BORDER CAN SIT A ROW OFF A TANGENT EDGE. Along p24's round at the foot of a closed spline outline
+    its border ran one row up the wall: the hint took the wall's lowest row and left the round's first row by the
+    plate - 196 facets, vertices 1.7e-3 off the round's patches (median; the wall's row: 0.35). Left out, they came
+    back from the seeds as 30-odd slivers of 0.2-0.7 mm2, planes and patches.
+    """
+    out_p, out_R = [], []
+    claimed = set(busy) | {i for _, F in pieces for i in F}
+    for (pr, F), R in zip(pieces, Rs):
+        if R.prim.kind != FREE:
+            out_p.append((pr, F))
+            out_R.append(R)
+            continue
+        lim = max(2.0 * tol_fit, R.max_res)
+        cur, add = set(F), []
+        for _ in range(HINT_RIM_ROWS):
+            ring = {j for i in cur for j in topo.adj[i] if j not in claimed and j not in cur and topo.planar[j]}
+            new = [j for j in sorted(ring) if float(np.abs(pr.dist(np.asarray(topo.verts[j]))).max()) <= lim]
+            if not new:
+                break
+            add += new
+            cur |= set(new)
+        if not add:
+            out_p.append((pr, F))
+            out_R.append(R)
+            continue
+        F2 = sorted(cur)
+        # (fitted again over them; else the patch as it is, its vertices already within lim of them)
+        p2 = _hint_free(topo, F2, tol_fit, min_faces, (1.0, 3.0))
+        R2 = describe_region(p2, topo, F2) if p2 is not None else None
+        if R2 is None or R2.max_res > max(lim, R.max_res):
+            p2 = pr
+            R2 = describe_region(pr, topo, F2)
+        if R2 is None or R2.max_res > max(lim, R.max_res) or R2.sag > max(1.5 * R.sag, R.sag + tol_fit):
+            Log.debug(f"{tag}: {len(add)} facets past its border would not hold" + (f" ({R2.max_res:.1e}, sag {R2.sag:.1e})" if R2 else ""))
+            out_p.append((pr, F))
+            out_R.append(R)
+            continue
+        Log.debug(f"{tag}: +{len(add)} facets past its border")
+        claimed |= set(add)
+        out_p.append((p2, F2))
+        out_R.append(R2)
+    return out_p, out_R
+
+
 def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float, min_faces: int, allow_free: bool = True, eng=None) -> List[Region]:
     """
     The hand-fixed groups as regions of their own (R.forced = the Hint),
@@ -21993,6 +22357,7 @@ def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float
         if not HINTS[g].done:
             groups[g].append(pl[j])
     forced: List[Region] = []
+    accepted = []
     taken: Set[int] = set()
     for g in sorted(groups):
         h = HINTS[g]
@@ -22015,7 +22380,7 @@ def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float
             h.result = h.result or f"only {len(G)} facet{'s' if len(G) != 1 else ''} of it left to fit"
             continue
         pieces = fit_hint(h.kind, topo, G, tol_fit, min_faces, allow_free, near=HINT_NEAR if h.max_dev is not None else None,
-                          surface=h.surface)
+                          surface=h.surface, arcs_cap=(h.max_dev or HINT_MAX_DEV) * max_edge_tol)
         if not pieces:
             h.result = f"no {h.kind} fits its {len(G)} facets"
             Log.warn(f"{tag}: {h.result} - left to the automatic segmentation")
@@ -22062,13 +22427,23 @@ def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float
                 h.result = f"its facets sag {deep[0]:.2g} mm below its {h.kind}, the mesh's chords at most {deep[1]:.2g}: they aren't its chords"
                 Log.warn(f"{tag}: {h.result} - left to the automatic segmentation")
                 continue
+        accepted.append((h, tag, pieces, Rs))
+        taken |= {i for _, F in pieces for i in F}
+    # ⚠️ THE ROWS PAST A PATCH'S BORDER ONCE EVERY HINT IS DECIDED. p20's variable round ends in 8 facets contours
+    # read as a cylinder of their own: while that hint was pending they weren't the round's to grow into, then
+    # the cylinder stood 0.26 mm off and was turned away, and they came back from the seeds as four slivers
+    # (1.3 mm2), the round's rim curves polylines on them. Grown last, only into what no accepted hint holds.
+    for h, tag, pieces, Rs in accepted:
+        if h.max_dev is not None and allow_free and any(R.prim.kind == FREE for R in Rs):
+            own = {i for _, F in pieces for i in F}
+            pieces, Rs = _hint_rim(topo, pieces, Rs, taken - own, tol_fit, min_faces, tag)
+            taken |= {i for _, F in pieces for i in F}
         for (pr, F), R in zip(pieces, Rs):
             R.forced = h
             R.repeated = True
             R.note = f"by hand ({h.kind})"
             R.fobjs = [topo.faces[i] for i in F]
             forced.append(R)
-            taken |= set(F)
             Log.info(f"{tag}: {len(F)} facets -> {pr.label()}, vertices within {R.max_res:.1e} mm (rms {R.rms:.1e}), facets' sag {R.sag:.1e}")
     if not forced:
         return regions
@@ -22091,10 +22466,44 @@ def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float
         for part in (_face_groups(set(rest), topo.adj) if len(rest) >= min_faces else []):
             if len(part) >= min_faces:
                 part = sorted(part)
-                R2 = describe_region(R.prim, topo, part)
+                R2 = describe_region(_simplest_left(R.prim, topo, part, tol_fit), topo, part)
                 R2.note, R2.repeated = R.note, R.repeated
                 R2.fobjs = [topo.faces[i] for i in part]
                 out.append(R2)
+    # ⚠️ A NEIGHBOUR ON THE HINT'S OWN SURFACE JOINS IT. The seeds' regions were merged on a common surface before
+    # the hints took their facets (Segmenter._merge_cosurface), not after: p25's convex round, a torus R 29.2 r 0.8
+    # all round, came from contours as 349 degrees, and the other 13 stayed a seed region on the same torus - two
+    # faces, an edge across the round the CAD doesn't have. Taken when the hint's own surface holds its vertices
+    # as well as it holds its own (no refit: the hint's surface stays the one it was checked with).
+    owner_o = {i: k for k, R in enumerate(out) for i in R.faces}
+    gone: Set[int] = set()
+    for F in forced:
+        if F.prim.kind in (FREE, PLANE):
+            continue
+        lim = max(2.0 * tol_fit, F.max_res)
+        changed = True
+        while changed:
+            changed = False
+            nb = sorted({owner_o[j] for i in F.faces for j in topo.adj[i] if j in owner_o} - gone)
+            for k in nb:
+                R = out[k]
+                if R.prim is None or R.prim.kind != F.prim.kind or getattr(R, "forced", None) is not None:
+                    continue
+                P = np.vstack([np.asarray(topo.verts[i]) for i in R.faces])
+                if float(np.abs(F.prim.dist(P)).max()) > lim:
+                    continue
+                union = sorted(set(F.faces) | set(R.faces))
+                Q = describe_region(F.prim, topo, union)
+                if Q is None or Q.max_res > lim or Q.sag > max(1.5 * F.sag, F.sag + tol_fit):
+                    continue
+                Log.debug(f"{F.note}: +{len(R.faces)} facets of a neighbour on its {F.prim.label()}")
+                for a in ("forced", "repeated", "note", "fallback"):
+                    setattr(Q, a, getattr(F, a))
+                Q.fobjs = [topo.faces[i] for i in union]
+                F.__dict__.update(Q.__dict__)
+                gone.add(k)
+                changed = True
+    out = [R for k, R in enumerate(out) if k not in gone]
     return forced + out
 
 
@@ -22801,9 +23210,10 @@ def main(argv=None) -> int:
     Log.info("Sequence: " + " ".join(w + ("" if v is None or v <= 0 else f"({v:g})") for w, v in seq))
     contours = bool(getattr(args, "contours", False)) and not only_a
     first_a: List = []
+    mesh = shape if contours else None  # (the mesh as read, for contours.py: not read a second time)
     shape, results, after_a = _convert_all(shape, args, seq, before, stem, only_a, first_a, keep=contours)
     if contours:
-        shape, results, after_a = _contours_pass(shape, results, after_a, args, seq, before, stem, out_path, first_a)
+        shape, results, after_a = _contours_pass(shape, results, after_a, args, seq, before, stem, out_path, first_a, mesh)
         if shape is None:
             return 1
     else:
@@ -22843,13 +23253,14 @@ def _save(shape, out_path: str, args, before, after_a, results):
     return _ri
 
 
-def _contours_pass(shape, results, after_a, args, seq, before, stem, out_path, first_a):
+def _contours_pass(shape, results, after_a, args, seq, before, stem, out_path, first_a, mesh=None):
     """
     --contours: the conversion saved, tools/contours.py's hints for the faces it cut (Contours.hints, on the STEP as
     read back), the conversion again with them - from the first Phase A kept in memory, whose segmentation the cache
     hands back. What tools/refit_contours.py did with two refit.py processes, the same files: <out>.contours.json
     (the --hints groups first; "pass2" = the output's size and mtime once made), <out>_pass1.step. Nothing to hint, or
-    contours.py failing: the first conversion stays. None on a failure of the second.
+    contours.py failing: the first conversion stays. None on a failure of the second. mesh: the input as read (its
+    facets, untouched by the phases), read again from the file if missing or not as many faces as the file had.
     """
     import json
     import shutil
@@ -22867,7 +23278,11 @@ def _contours_pass(shape, results, after_a, args, seq, before, stem, out_path, f
 
         _ct.R.Log.no_color, _ct.R.Log.level = Log.no_color, Log.level
         # (its own copy of this file - `refit`, not __main__ - fresh globals, as in a process of its own)
-        hs = _ct.Contours.from_file(args.input).hints(_ct.R.read_input(out_path)[0])
+        if mesh is None or count_sub(mesh, TopAbs_FACE) != before["faces"]:
+            cn = _ct.Contours.from_file(args.input)
+        else:
+            cn = _ct.Contours(_ct.R.Topo(mesh))
+        hs = cn.hints(_ct.R.read_input(out_path)[0])
     except (Exception, SystemExit) as ex:  # (the first conversion is saved: a failure here costs only the second; read_input exits)
         Log.warn(f"contours.py failed ({type(ex).__name__}: {ex}): the conversion stays")
         return shape, results, after_a
