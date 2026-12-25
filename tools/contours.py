@@ -1,6 +1,9 @@
 """
 contours.py - the CAD's edges read from the mesh alone.
 
+An STL still in the order its exporter wrote it (Autodesk's and the like) tells its faces by that order:
+stl_order.py reads them, 95-100% of the CAD's whole. For any other mesh, what follows.
+
 Every interior edge of the mesh is scored from the tessellation itself - no surface is fitted:
   strong  a crease (over 20 degrees), a jump in facet size (4x, turning half a degree at least),
           a flat patch much wider than what is across the edge (a plane beside a round's strip:
@@ -66,8 +69,8 @@ Every threshold was tried on all six: what helped four and hurt test12/14 was le
 
 As a module:
   import contours as C
-  c = C.Contours.from_file("part.stl")      # or C.Contours(topo) on a refit.Topo
-  c.labels                                  # face label per triangle
+  c = C.Contours.from_file("part.stl")      # or C.Contours(topo, "part.stl") on a refit.Topo of it
+  c.labels                                  # face label per triangle (c.by_order: told by the file's order)
   c.polylines()                             # the contours as chains of mesh vertices
   c.faces()                                 # per face: triangles, area, flat or curved
   c.follow(shape)                           # a B-Rep's edges against the contours
@@ -2757,6 +2760,64 @@ def extract(m):
     return lab, strong, weak, cut
 
 
+def file_tells(path):
+    """whether the order of the triangles in the STL at path tells the CAD's faces (see file_faces)"""
+    try:
+        import stl_order
+        return stl_order.faces(stl_order.read(path)) is not None
+    except (ImportError, OSError, ValueError):
+        return False
+
+
+def file_faces(m, path, surfaces=False):
+    """the faces told by the order of the triangles in the STL the Mesh was read from (stl_order.py), None when it is
+    in no exporter's order it knows
+
+    On the seven parts with their CAD, 95-100% of the CAD's faces come out whole; by the pipeline above, 39-91%.
+    surfaces: also what each face lies on, a row per face number (stl_order.surfaces)."""
+    if not path or not str(path).lower().endswith(".stl"):
+        return None
+    try:
+        import stl_order
+        tris = stl_order.read(path)
+        if tris is not None and R.UNIT != 1.0:  # (as refit reads the mesh)
+            tris = tris * np.float32(R.UNIT)
+        found = stl_order.faces(tris, eps=R.MESH_ERR)
+    except (ImportError, OSError, ValueError):
+        return None
+    if found is None:
+        return None
+    # the mesh's triangles among the file's, by their corners (OCC's reader numbers them its own way)
+    n = 3 * len(tris)
+    _, v = np.unique(np.r_[tris.reshape(-1, 3), m.topo.vpos.astype(np.float32)] + np.float32(0), axis=0, return_inverse=True)
+    v = v.ravel().astype(np.int64)
+    N = int(v.max()) + 1
+    key = [(t[:, 0] * N + t[:, 1]) * N + t[:, 2] for t in (np.sort(v[:n].reshape(-1, 3), axis=1), np.sort(v[n:][m.tv], axis=1))]
+    k = np.argsort(key[0], kind="stable")
+    at = np.minimum(np.searchsorted(key[0], key[1], sorter=k), len(k) - 1)
+    lab = np.where(key[0][k[at]] == key[1], found[k[at]], -1)
+    if (lab < 0).mean() > 0.01:
+        return None
+    n_faces = int(found.max()) + 1
+    # (a triangle the reader changed: as the neighbour it turns least from)
+    a, b = m.ef[:, 0], m.ef[:, 1]
+    order = np.argsort(m.ang, kind="stable")
+    while (lab < 0).any():
+        e = order[(lab[a[order]] < 0) != (lab[b[order]] < 0)]
+        if not len(e):
+            lab[lab < 0] = lab.max() + 1
+            break
+        for i in e.tolist():
+            x, y = (a[i], b[i]) if lab[a[i]] < 0 else (b[i], a[i])
+            if lab[x] < 0:
+                lab[x] = lab[y]
+    if not surfaces:
+        return lab
+    rows = stl_order.surfaces(tris, found, R.MESH_ERR)
+    more = int(lab.max()) + 1 - n_faces
+    return lab, np.vstack([rows, np.full((max(more, 0), rows.shape[1]), -1.0)])
+
+
 # --- the result -----------------------------------------------------------------------------------
 
 def _seg_dist(P, A, B):
@@ -2770,11 +2831,17 @@ def _seg_dist(P, A, B):
 class Contours:
     """the contours of a triangle mesh (a refit.Topo of it)"""
 
-    def __init__(self, topo):
+    def __init__(self, topo, path=None):
+        """path: the STL the topo was read from, for the faces its order tells"""
         self.topo = topo
-        self.m = Mesh(topo)
-        self.labels, self.strong, self.weak, self.kept = extract(self.m)
-        m = self.m
+        m = self.m = Mesh(topo)
+        self.labels = file_faces(m, path)
+        self.by_order = self.labels is not None
+        if self.by_order:
+            self.strong, self.weak = score(m)
+            self.kept = self.labels[m.ef[:, 0]] != self.labels[m.ef[:, 1]]
+        else:
+            self.labels, self.strong, self.weak, self.kept = extract(m)
         # the contours are where the faces part (after the small ones went to their neighbours)
         self.border = self.labels[m.ef[:, 0]] != self.labels[m.ef[:, 1]]
         self.P0 = topo.vpos[m.ev[:, 0]]
@@ -2788,7 +2855,7 @@ class Contours:
     @classmethod
     def from_file(cls, path):
         sh = R.read_input(path)[0]
-        return cls(R.Topo(sh))
+        return cls(R.Topo(sh), path)
 
     # (what it found)
     def summary(self):
@@ -3193,7 +3260,15 @@ class Contours:
                 out.append(dict(type="freeform", label=f"contours face {l}", points=self.cents[ts].tolist(),
                                 areas=self.areas[ts].tolist(), max_dev=HINT_DEV))
                 continue
-            if share.max() >= HINT_COVER * A:
+            # ⚠️ SLIVERS ARE A CUT TOO: test17's elbow, 16 mm2 one free-form face holds within 1.4e-3, came as a B-spline
+            # over 96% of it, a 13-facet one and two loose triangles - past HINT_COVER, no hint, the slivers left. Flats
+            # and B-splines of the conversion lying wholly in our face, beside the large B-spline. Only where no plane,
+            # cylinder or cone holds ours: a cylinder 4e-3 off for a B-spline the conversion had right left four slivers of
+            # 0.18 mm2 for two of 0.015 (test17)
+            top = int(pf[share.argmax()])
+            slivers = [q for q, a_q in zip(pf.tolist(), share.tolist()) if top >= 0 and spline[top] and q >= 0 and q != top
+                       and (spline[q] or stype[q] == "Plane") and a_q >= HINT_COVER * float(self.areas[sf == q].sum())]
+            if share.max() >= HINT_COVER * A and not (slivers and min(x[0] for x in _surfaces(m, ts, scan=True)[:2]) >= FIT_TOL):
                 # ⚠️ ...UNLESS THAT ONE FACE IS A B-SPLINE OVER AN EXACT CYLINDER OR CONE: test9's floor and walls
                 # (r 77, r 249, within 1e-6) and test12/14's cylinders r 0.4-8 came as pieces of B-splines.
                 # Not where ours is that B-spline (holds HINT_COVER of it): the conversion drew the same face and
@@ -3321,9 +3396,11 @@ def cad_faces(step, shB, topo, m, defl=0.01, margin=0.03):
     Per triangle of the mesh: the face of the true CAD it was cut from (the CAD aligned by ICP), and how far its
     centroid is from it. ⚠️ NOT THE NEAREST FACE: beside a tangent edge both faces are within a chord's sag of the
     centroid, and the nearest one is a coin's toss (the truth of 12/11 was noisy exactly where it mattered). Of the faces
-    within `margin` of the nearest, the one whose normal there is the triangle's own - a facet in a plane has the
-    plane's normal, the first strip of the round beside it is half a step away; by distance only where the normals
-    agree (two patches of one smooth surface).
+    within `margin` of the nearest, the one all three corners are on (the next face ends at the edge: the corner on
+    the far side is a strip's width from it); then the one whose normal there is the triangle's own - a facet in a plane
+    has the plane's normal, the first strip of the round beside it is half a step away; by distance only where the
+    normals agree (two patches of one smooth surface). Against exact distances, the triangles on the wrong face: 28
+    of test13's 9926 (3389 without the corners), 309 of test12's 53968 (13495).
     Returns (face index per triangle, distance per triangle, the CAD shape).
     """
     from icp import align, tri_index
@@ -3333,7 +3410,8 @@ def cad_faces(step, shB, topo, m, defl=0.01, margin=0.03):
     nA = np.cross(tA[:, 1] - tA[:, 0], tA[:, 2] - tA[:, 0])
     nA /= np.maximum(np.linalg.norm(nA, axis=1), 1e-300)[:, None]
     C0 = toA(np.array([topo.cents[i] for i in range(topo.nF)]))
-    V = toA(topo.vpos)[m.tv]
+    PA = toA(topo.vpos)
+    V = PA[m.tv]
     nM = np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0])
     nM /= np.maximum(np.linalg.norm(nM, axis=1), 1e-300)[:, None]
     pi, ti, d, _ = idx.near(C0, margin)
@@ -3344,12 +3422,44 @@ def cad_faces(step, shB, topo, m, defl=0.01, margin=0.03):
     first = np.r_[True, (pi[1:] != pi[:-1]) | (f[1:] != f[:-1])]
     pi, ti, d, f = pi[first], ti[first], d[first], f[first]
     ang = np.degrees(np.arccos(np.clip(np.abs(np.einsum("ij,ij->i", nM[pi], nA[ti])), 0.0, 1.0)))
-    # (the normals to within 0.2 degrees, then the distance)
-    o = np.lexsort((d, np.round(ang / 0.2), pi))
+    # the farthest of the three corners from the face (its tessellation is within defl of it)
+    nf = int(fA.max()) + 1
+    vi, wi, dv, _ = idx.near(PA, margin)
+    key = vi.astype(np.int64) * nf + fA[wi]
+    o = np.lexsort((dv, key))
+    key, dv = key[o], dv[o]
+    first = np.r_[True, key[1:] != key[:-1]]
+    key, dv = key[first], dv[first]
+    far = np.zeros(len(pi))
+    for j in range(3):
+        want = m.tv[pi, j].astype(np.int64) * nf + f
+        at = np.minimum(np.searchsorted(key, want), len(key) - 1)
+        far = np.maximum(far, np.where(key[at] == want, dv[at], 10 * margin))
+    # (corners to within twice the tessellation's own error, the normals to within 0.2 degrees, then the distance)
+    o = np.lexsort((d, np.round(ang / 0.2), np.where(far <= 2 * defl, 0, np.round(far / defl)), pi))
     pi, d, f = pi[o], d[o], f[o]
     first = np.r_[True, pi[1:] != pi[:-1]]
     face = np.zeros(topo.nF, dtype=int); dist = np.full(topo.nF, np.inf)
     face[pi[first]] = f[first]; dist[pi[first]] = d[first]
+    # a CAD face is in one piece: a scrap of it elsewhere (slivers, whose normal is noise, on two faces' corners) is the
+    # neighbour's across its longest side
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    a, b = m.ef[:, 0], m.ef[:, 1]
+    for _ in range(6):
+        same = face[a] == face[b]
+        n, piece = connected_components(coo_matrix((np.ones(int(same.sum())), (a[same], b[same])), shape=(topo.nF,) * 2), directed=False)
+        area = np.bincount(piece, m.area, minlength=n)
+        own = np.zeros(n, dtype=int); own[piece] = face
+        o = np.lexsort((-area, own))
+        scrap = np.ones(n, bool); scrap[o[np.r_[True, own[o][1:] != own[o][:-1]]]] = False
+        out = scrap[piece]
+        if not out.any():
+            break
+        for x, y in ((a, b), (b, a)):
+            k = np.nonzero(out[x] & ~out[y])[0]
+            k = k[np.argsort(m.len[k], kind="stable")]           # (the longest last: it stays)
+            face[x[k]] = face[y[k]]
     return face, dist, shA
 
 
@@ -3461,7 +3571,7 @@ def main(argv=None):
         a.cad = a.orig
     shB = R.read_input(a.mesh)[0]
     topo = R.Topo(shB)
-    c = Contours(topo)
+    c = Contours(topo, a.mesh)
     s = c.summary()
     rep = dict(mesh=os.path.abspath(a.mesh), summary=s)
     print(f"{os.path.basename(a.mesh)}: {s['triangles']} triangles, {s['edges']} edges; strong {s['strong']}, weak {s['weak']}, kept {s['kept']}; "

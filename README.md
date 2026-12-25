@@ -62,6 +62,12 @@ meshes:
 python refit.py test/test0.stl
 ```
 
+An STL exported by Fusion, Inventor or a few other CADs tells, in the order of its triangles, which face
+of the CAD each of them came from: the part is rebuilt from those faces, one by one, instead of looking
+for them (it needs `numba`). `test0` comes out with the 82 faces of its CAD, each of its own type. Any
+other mesh is converted twice, the second time with the faces the first one had cut into pieces.
+`--no-contours` converts once, without them.
+
 Verify the result against the source mesh:
 
 ```bash

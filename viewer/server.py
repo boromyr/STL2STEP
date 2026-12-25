@@ -198,6 +198,37 @@ def _transform(P, loc):
     return P @ M[:, :3].T + M[:, 3]
 
 
+def _remesh_face(R, f, lin, P, T):
+    """
+    The points and triangles of a face BRepMesh got wrong at the viewer's
+    settings (none, or not its area within 10%), from the settings that come
+    closest to its area; P, T as they are when they're right.
+    The mesher gives up on a valid face at one deflection and does it at the
+    next, and the face was a hole on screen. Alone, its rim isn't cut where
+    its neighbours' is: a crack under the deflection, instead of the hole.
+    """
+    def off(P, T):
+        a = float(0.5 * np.linalg.norm(np.cross(P[T[:, 1]] - P[T[:, 0]], P[T[:, 2]] - P[T[:, 0]]), axis=1).sum()) if len(T) else 0.0
+        return abs(a - want)
+
+    want = R.face_area(f)
+    best, err = (P, T), off(P, T)
+    for d, ang in ((lin / 4, 0.1), (lin / 20, 0.1), (lin, 0.3), (lin / 4, 0.3), (lin / 20, 0.5), (lin / 100, 0.1)):
+        if err <= 0.1 * want + 1e-6:
+            break
+        g = R.td_Face(R.copy_shape(f))
+        R._BRepMesh.BRepMesh_IncrementalMesh(g, d, False, ang, False)
+        loc = R.TopLoc_Location()
+        tri = R.bt_Triangulation(g, loc)
+        if tri is None or not tri.NbTriangles():
+            continue
+        Q, U = R._tri_arrays(tri)
+        Q = _transform(Q, loc)
+        if off(Q, U) < err:
+            best, err = (Q, U), off(Q, U)
+    return best
+
+
 def step_payload(path):
     R = refit_module()
     GCPnts = R._m("GCPnts")
@@ -240,8 +271,9 @@ def step_payload(path):
             if tri is not None and tri.NbTriangles():
                 P, T = R._tri_arrays(tri)
                 P = _transform(P, loc)
-                if f.Orientation() == R.TopAbs_REVERSED:
-                    T = T[:, [0, 2, 1]]
+            P, T = _remesh_face(R, f, lin, P, T)
+            if f.Orientation() == R.TopAbs_REVERSED:
+                T = T[:, [0, 2, 1]]
             area = 0.0
             if len(T):
                 A, B, C = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
@@ -456,7 +488,7 @@ def contours_bytes(stl, cad=None):
         try:
             shB = R.read_input(stl)[0]
             topo = R.Topo(shB)
-            c = C.Contours(topo)
+            c = C.Contours(topo, stl)
             m = c.m
             a, b = m.ef[:, 0], m.ef[:, 1]
             pred = c.border
@@ -954,6 +986,7 @@ class Job:
             "elapsed": (self.t1 or time.time()) - self.t0,
             "output": self.output if out_ok else None,
             "report": rep if (out_ok and os.path.isfile(rep)) else None,
+            "contours": out_ok and with_contours(self.output),
         }
 
 
@@ -979,6 +1012,12 @@ def source_mesh(step_path):
         if e.lower() == ".stl" and os.path.normcase(s) == os.path.normcase(b) and os.path.isfile(os.path.join(d, n)):
             return os.path.join(d, n)
     return None
+
+
+def with_contours(out):
+    """whether the output was made with contours: refit.py writes its hints file after it"""
+    hints = os.path.splitext(out)[0] + ".contours.json"
+    return os.path.isfile(out) and os.path.isfile(hints) and os.path.getmtime(hints) >= os.path.getmtime(out)
 
 
 def default_output(inp, seq_args):
@@ -1067,7 +1106,7 @@ class Handler(BaseHTTPRequestHandler):
                 with open(os.path.join(HERE, "index.html"), "rb") as f:
                     return self._send(200, f.read(), "text/html; charset=utf-8")
             if u.path == "/api/info":
-                return self._send(200, {"root": ROOT, "python": _python_exe(), "refit": REFIT, "cpus": os.cpu_count()})
+                return self._send(200, {"root": ROOT, "python": _python_exe(), "refit": REFIT})
             if u.path == "/api/exists":
                 p = resolve(q.get("path"))
                 return self._send(200, {"exists": os.path.isfile(p) and p.lower().endswith(EXTS)})
@@ -1086,6 +1125,7 @@ class Handler(BaseHTTPRequestHandler):
                 orig = stem + "_original.step"
                 return self._send(200, {
                     "output": out if (os.path.isfile(out) and out != p) else None,
+                    "contours": with_contours(out),
                     "original": orig if os.path.isfile(orig) else None,
                     "mesh": source_mesh(p) if p.lower().endswith((".step", ".stp")) else None,
                 })
@@ -1163,16 +1203,14 @@ class Handler(BaseHTTPRequestHandler):
                 # (the hand fixes picked in the page, if asked and there are any)
                 if body.get("hints") and os.path.isfile(hints_path(inp)) and "--hints" not in args:
                     args += ["--hints", hints_path(inp)]
-                # (with contours: tools/refit_contours.py - refit.py --contours: the conversion, the faces it cut as
-                # hints, the conversion again, in one process; it passes the same arguments on)
-                # (refine: the conversion already there is the first pass - steps 2-3 only)
+                # (refine: the conversion already there is the first pass of refit.py --contours - tools/refit_contours.py does
+                # steps 2-3 only, or the whole of it anew with the faces the file tells)
                 if body.get("refine"):
                     if not os.path.isfile(out):
                         return self._send(400, {"error": "convert it first: refine starts from the conversion shown"})
                     cmd = [_python_exe(), "-u", REFIT_CONTOURS, inp, *args, "-o", out, "--from", out, "--no-color"]
                 else:
-                    prog = REFIT_CONTOURS if body.get("contours") else REFIT
-                    cmd = [_python_exe(), "-u", prog, inp, *args, "-o", out, "--no-color"]
+                    cmd = [_python_exe(), "-u", REFIT, inp, *args, "-o", out, "--no-color"]
                 j = Job(cmd, inp, out)
                 JOBS[j.id] = j
                 return self._send(200, {"id": j.id, "cmd": cmd, "output": out})

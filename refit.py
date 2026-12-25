@@ -59,13 +59,24 @@ PHASE C (-c) : fillets, chamfers, countersinks, counterbores, corner spheres,
                face of the chain, however tangent (test13: all 57 faces of
                its CAD, one to one).
 
+PHASE K       : (an STL in the order its exporter wrote it)
+               the file tells the CAD's faces (tools/stl_order.py): each is
+               converted as the one face it is, on the surface its vertices
+               lie on - plane, cylinder, cone, sphere, torus or one B-spline
+               sheet, holes and all - and no phase merges or grows anything
+               across the border of two of them. Phase C is left with what the
+               engine refused (see KNOWN FACES). test0 comes out its CAD's 82
+               faces, every one of its own type.
+
 THE PHASES RUN IN THE ORDER THEY'RE WRITTEN, and none pulls another one in.
-Without flags the sequence is A C A(0.005) C A(0.005): the one that came out
-best on the test parts (see DEFAULT_SEQUENCE). You can write whatever you
-need:
+Without flags the sequence is A C A(0.005) (see DEFAULT_SEQUENCE), with C
+A(0.005) once more only where that C refused regions. It always goes with the
+CAD's faces read off the mesh (--contours): Phase K before the C where the
+file tells them, otherwise the C and the A once more, with the faces the first
+ones cut into pieces as hints. You can write whatever you need:
   refit.py x.stl -c                 only Phase C, on the raw mesh
   refit.py x.stl -a -b -c           holes first, without the final re-merge
-  refit.py x.stl -a -c -a 0.005     one Phase C only (faster)
+  refit.py x.stl --no-contours      the phases alone
 It's also useful for finding where a defect comes from: if '-c' alone shows
 it, it's not Phase A's fault.
 ⚠️ The 0.005 mm re-merge doesn't move anything: measured on all the test
@@ -505,11 +516,18 @@ improved it.
    ACCEPTED. It's the only tolerance of the two curved phases: all the
    others derive from it.
        region growth                  10 x tol   (never beyond 1e-3 x diagonal)
-       intersection curves             4 x tol
+       curves on a region's border     2 x tol   (4 where the chords are long)
        "same surface as the neighbor" 50 x tol
        edge-tolerance ceiling         20 x tol   (--max-edge-tol)
-   Default: 1e-5 x diagonal, minimum 2e-4. On a part with a 148 mm
-   diagonal that's 1.5e-3.
+   Default: 1e-5 x diagonal, minimum 2e-4 (1.5e-3 on a part with a 148 mm
+   diagonal), and more on a mesh that is less exact than that: noise,
+   coordinates cut to a few decimals (see mesh_tolerance). The ceiling is
+   then 5 x tol: noise doesn't deepen the chords.
+
+THE UNIT. An STL has none, and the lengths in this file are millimetres of
+parts 30-300 mm across. A part under 20 or over 1000 across (inches, metres)
+is worked on a power of two larger or smaller and written back at its own
+size; the lengths you give are always the file's.
    ⚠️ WIDENING IT DOESN'T RECOGNIZE MORE: IT RECOGNIZES LESS.
    It's the opposite of what intuition says, and it's measured. test9, a
    coarse mesh (26,384 triangles over 112 mm), always
@@ -550,19 +568,18 @@ that's been moved.
 
 USAGE
 -----
-    python refit.py part.stl                  # A C A(0.005) C A(0.005), the default
+    python refit.py part.stl                  # A C A(0.005) with the CAD's faces, the default
     python refit.py part.stl --report         # the same, with a .txt report
     python refit.py part.stl -a               # Phase A only
     python refit.py part.stl -a 0.01          # Phase A only, 10-micron merge
     python refit.py part.stl -a -b            # A + holes only
-    python refit.py part.stl -a -c -a 0.005   # one Phase C only (faster)
+    python refit.py part.stl --no-contours    # the phases alone, without the CAD's faces (tools/contours.py)
     python refit.py part.stl -a -b -c -a 0.01 # holes first, final merge at 10 um
     python refit.py part.stl -b -c -i 2       # two B/C cycles before saving
     python refit.py part.stl -j 22            # 22 worker processes
     python refit.py part.stl -j 1             # everything on one core (same result, slower)
     python refit.py part.step -o out.step     # STEP input
     python refit.py part.stl --hints part.hints.json  # with the hand fixes picked in the viewer
-    python refit.py part.stl --contours               # again with the faces tools/contours.py says it cut
     python refit.py --check                   # check the environment
 
 DEPENDENCIES
@@ -1528,6 +1545,20 @@ MESH_TURN = None
 # Significant digits of an ASCII STL's coordinates, when coarser than the
 # float32 of a binary one (OpenSCAD writes six: 21.4919): None otherwise.
 MESH_DIGITS: Optional[int] = None
+# How far off the surface it came from a vertex is (one standard deviation)
+# where that is more than float32: the file rounded its coordinates to a few
+# decimals (_decimal_grid), or has noise (analyze_mesh's roughness). 0.0 for an
+# exact mesh. The known faces are recognized by it (_known_prim), and the edge
+# ceilings don't grow with a tolerance raised by it (edge_ceiling).
+MESH_ERR = float(os.environ.get("REFIT_MESH_ERR", "0") or 0.0)  # (the environment: the worker processes read it too)
+# ⚠️ THE LENGTHS WRITTEN IN THIS FILE ARE MILLIMETRES, OF PARTS 30-300 mm ACROSS,
+# and an STL has no unit. test0 in metres came out in 315 faces, 48 of the
+# CAD's 82: the last Phase A's 0.005 was 5 mm of it. A part whose diagonal is
+# out of UNIT_DIAG is worked on UNIT times its size - a power of two, exact in
+# float32 - and written back at its own. Only main() asks for it (UNIT_AUTO):
+# the tools read a mesh as it is.
+UNIT, UNIT_AUTO = float(os.environ.get("REFIT_UNIT", "1") or 1.0), False
+UNIT_DIAG = (20.0, 1000.0)
 # What the mesh says of itself before anything is fitted (analyze_mesh, set
 # by read_stl), and what that makes of the automatic tolerances: a factor on
 # the one the size alone gives (auto_tol).
@@ -1551,6 +1582,17 @@ def size_tol(diag: float) -> float:
     absolute floor would be a thousandth of it).
     """
     return max(min(2e-4, 1e-4 * diag), 1e-5 * diag)
+
+
+def edge_ceiling(tol: float, diag: float) -> float:
+    """
+    The default edge tolerance ceiling (--max-edge-tol): 20 tolerances, and no
+    less than 2e-4 of the diagonal.
+    ⚠️ FIVE WHERE THE MESH'S ERROR RAISED THE TOLERANCE: what the ceiling leaves
+    room for is the chords' sag, which noise doesn't deepen. At 20, test10
+    rounded to 0.01 mm (tolerance 0.012) took sheets standing 0.72 mm off it.
+    """
+    return max((5.0 if MESH_ERR > 0.0 else 20.0) * tol, 2e-4 * diag)
 
 
 def auto_tol(diag: float) -> float:
@@ -1690,8 +1732,8 @@ def mesh_tolerance(info: dict) -> Tuple[float, str]:
                   big part in very small triangles);
       grid      : no less than 4 times what the coordinates round to (a
                   small part far from the origin, an ASCII file with few
-                  digits): below that the vertices of an exact face are
-                  not on it.
+                  digits, coordinates cut to 2-3 decimals): below that the
+                  vertices of an exact face are not on it.
     Returns (tolerance, which of them set it).
     """
     tol, why = size_tol(info["diag"]), "size"
@@ -1718,8 +1760,63 @@ def coord_eps(m: float) -> float:
     """
     e = max(1e-6, 2.5 * 2.0**-24 * m)
     if MESH_DIGITS is not None and m > 0:
-        e = max(e, 0.75 * 10.0 ** (math.floor(math.log10(m)) + 1 - MESH_DIGITS))
+        e = max(e, 0.75 * UNIT * 10.0 ** (math.floor(math.log10(m / UNIT)) + 1 - MESH_DIGITS))
     return e
+
+
+def _decimal_grid(P) -> float:
+    """
+    The step (0.1 ... 1e-5) of the decimal grid the vertices lie on, 0.0 when
+    it is no coarser than float32 tells.
+    ⚠️ A BINARY STL CAN BE ROUNDED TOO, by a program that writes 2-3 decimals:
+    its curved faces are off by that much and its flat ones along the axes
+    still exact, so analyze_mesh reads no roughness - test10 cut to 0.001 mm
+    kept the size's tolerance, and its cylinders came out B-splines (108 of 142
+    CAD faces right, 134 told of it). At most 31% of the vertices of the 27
+    test meshes lie on a grid coarser than float32, all of a rounded one's.
+    """
+    m = float(np.abs(P).max()) if len(P) else 0.0
+    fe = 2.0**-23 * m
+    for k in range(1, 6):
+        s = 10.0**-k
+        if s <= 8.0 * fe:
+            break
+        if (np.abs(P - np.round(P / s) * s) <= fe).all(axis=1).mean() > 0.99:
+            return s
+    return 0.0
+
+
+def _unit_for(diag: float) -> float:
+    """the power of two that brings a diagonal out of UNIT_DIAG back into it; 1.0 for one inside"""
+    lo, hi = UNIT_DIAG
+    if not diag > 0.0 or lo <= diag <= hi:
+        return 1.0
+    return 2.0 ** (math.ceil(math.log2(lo / diag)) if diag < lo else -math.ceil(math.log2(diag / hi)))
+
+
+def _scaled(shape, k: float):
+    """the shape k times larger, about the origin"""
+    if k == 1.0:
+        return shape
+    t = _m("gp").gp_Trsf()
+    t.SetScale(gp_Pnt(0.0, 0.0, 0.0), k)
+    return _BRepBuilderAPI.BRepBuilderAPI_Transform(shape, t, True).Shape()
+
+
+def _hint_units(groups, k: float) -> list:
+    """the groups of a hints file (load_hints) k times larger"""
+    if k == 1.0:
+        return groups
+    out = []
+    for g in groups:
+        g = dict(g)
+        g["points"] = (np.asarray(g.get("points", []), float) * k).tolist()
+        if g.get("areas"):
+            g["areas"] = (np.asarray(g["areas"], float) * k * k).tolist()
+        if isinstance(g.get("surface"), dict):
+            g["surface"] = {n: (np.asarray(v, float) * k).tolist() if n in ("center", "r0", "r1") else v for n, v in g["surface"].items()}
+        out.append(g)
+    return out
 
 
 def _ascii_digits(path: str) -> Optional[int]:
@@ -1831,6 +1928,36 @@ def _open_edges(T) -> int:
     k = E[:, 0] * (int(T.max()) + 1) + E[:, 1]
     r = E[:, 1] * (int(T.max()) + 1) + E[:, 0]
     return int((~np.isin(k, r)).sum())
+
+
+def _cancel_folds(T):
+    """
+    Triangles folded onto their own reverse (same three vertices, opposite
+    winding, joined across a side nobody else has), both removed: the sides
+    left match each other. Returns (T, triangles removed).
+    ⚠️ ONE OF THE TWO IS A HOLE. Fusion's STL of test20 has two such pairs, a
+    fold 0.01 mm wide; "duplicates removed" kept one of each and left four
+    free edges, from there to the STEP file. Two bodies touching on a
+    triangle are the same pair too, but every side of theirs is shared by
+    the bodies' other triangles: those stay.
+    """
+    n0 = len(T)
+    while len(T):
+        _, inv, cnt = np.unique(np.sort(T, axis=1), axis=0, return_inverse=True, return_counts=True)
+        inv = np.asarray(inv).ravel()
+        dup = np.flatnonzero(cnt[inv] == 2)
+        if not len(dup):
+            break
+        E = np.sort(T[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+        _, ie, ce = np.unique(E, axis=0, return_inverse=True, return_counts=True)
+        uses = ce[np.asarray(ie).ravel()].reshape(-1, 3)
+        dup = dup[np.argsort(inv[dup], kind="stable")].reshape(-1, 2)
+        sides = lambda t: {(int(t[0]), int(t[1])), (int(t[1]), int(t[2])), (int(t[2]), int(t[0]))}
+        gone = [k for i, j in dup if (uses[i] == 2).any() and not (sides(T[i]) & sides(T[j])) for k in (i, j)]
+        if not gone:
+            break
+        T = np.delete(T, gone, axis=0)
+    return T, n0 - len(T)
 
 
 def _zip_needles(P, T):
@@ -1986,6 +2113,7 @@ def mesh_precheck(P, T, name: str = "mesh"):
     """
     T, nflip = _flip_needles(P, T)
     T, nzip = _zip_needles(P, T)
+    T, nfold = _cancel_folds(T)
     c0 = mesh_census(P, T)
     ms = None
     try:
@@ -2006,6 +2134,8 @@ def mesh_precheck(P, T, name: str = "mesh"):
         issues.append(f"{nflip} zero-area triangle(s) flipped with their neighbor")
     if nzip:
         issues.append(f"{nzip} zero-area triangle(s) in strips removed and the crack zipped")
+    if nfold:
+        issues.append(f"{nfold} triangles folded onto their own reverse removed")
     labels = (
         ("repeated_vertex", "triangles with a repeated vertex"),
         ("zero_area", "zero-area triangles left"),
@@ -2093,16 +2223,30 @@ def read_stl(path: str):
     if tri is None or tri.NbTriangles() == 0:
         Log.error(f"Empty or unreadable STL: {path}")
         sys.exit(3)
-    global MESH_DIGITS
+    global MESH_DIGITS, MESH_ERR, UNIT
+    P, T = _tri_arrays(tri)
+    diag = float(np.linalg.norm(P.max(axis=0) - P.min(axis=0)))
+    MESH_ERR, UNIT = 0.0, _unit_for(diag) if UNIT_AUTO else 1.0
+    grid = _decimal_grid(P) * UNIT
+    if UNIT != 1.0:
+        Log.info(f"A part {diag:.3g} across: worked on at {UNIT:g} times its size, written back at its own (the lengths below are the scaled part's)")
+        P = P * UNIT
+    os.environ["REFIT_UNIT"] = repr(UNIT)
     MESH_DIGITS = _ascii_digits(path)
     if MESH_DIGITS is not None:
-        Log.info(f"ASCII STL with {MESH_DIGITS} significant digits: vertices count as exact within {coord_eps(float(np.abs(_tri_arrays(tri)[0]).max())):.1e} mm")
-    P, T = _tri_arrays(tri)
+        Log.info(f"ASCII STL with {MESH_DIGITS} significant digits: vertices count as exact within {coord_eps(float(np.abs(P).max())):.1e} mm")
     P2, T2, _ = mesh_precheck(P, T, os.path.basename(path))
     global MESH_INFO, TOL_FACTOR
     MESH_INFO, TOL_FACTOR = None, 1.0
     try:
         MESH_INFO = analyze_mesh(P2, T2)
+        if grid > 0.0 and MESH_INFO is not None:
+            # (0.3 steps: the standard deviation of a rounding. A part of flat faces at round sizes is on a grid too, and
+            # exact: it was rounded only if more of it is flat within that)
+            info = analyze_mesh(P2, T2, max(MESH_INFO["eps"], 0.3 * grid))
+            if info["flat"] > MESH_INFO["flat"] + 0.02:
+                MESH_INFO, MESH_ERR = info, 0.3 * grid
+                Log.info(f"Coordinates rounded to {grid / UNIT:g}: the vertices are off their surfaces by about {MESH_ERR:.1e} mm")
     except Exception as ex:
         Log.debug(f"mesh analysis failed: {ex}")
     if MESH_INFO is not None:
@@ -2110,13 +2254,15 @@ def read_stl(path: str):
         t_, why_ = mesh_tolerance(i_)
         TOL_FACTOR = t_ / size_tol(i_["diag"])
         i_["tol"], i_["tol_from"] = t_, why_
+        if why_ == "roughness":
+            MESH_ERR = min(i_["rough"], t_ / 4.0)  # (past that the tolerance itself no longer holds it)
         Log.info(
             f"Mesh: diagonal {i_['diag']:.1f} mm · median side {i_['edge']:.3g} mm · coordinates exact to {i_['eps']:.1e} mm · "
             f"flat {100.0 * i_['flat']:.0f}% of the smooth area · " + (f"noisy zones {100.0 * i_['noisy']:.0f}% · " if i_.get("noisy", 0.0) >= 0.005 else "") + f"roughness {i_['rough']:.1e} mm -> automatic tolerance {t_:.1e} mm (from its {why_}"
             + (f": {TOL_FACTOR:.2g} times the size's" if abs(TOL_FACTOR - 1.0) > 1e-9 else "") + ")"
         )
-    os.environ["REFIT_TOL_FACTOR"] = repr(TOL_FACTOR)
-    if P2 is not P or T2.shape != T.shape or not np.array_equal(T2, T):
+    os.environ["REFIT_TOL_FACTOR"], os.environ["REFIT_MESH_ERR"] = repr(TOL_FACTOR), repr(MESH_ERR)
+    if UNIT != 1.0 or P2 is not P or T2.shape != T.shape or not np.array_equal(T2, T):
         tri = _tri_from_arrays(P2, T2)
     mk = _BRepBuilderAPI.BRepBuilderAPI_MakeShapeOnMesh(tri)
     mk.Build()
@@ -2141,7 +2287,7 @@ def read_step(path: str):
     if shape.IsNull():
         Log.error("The STEP file contains no transferable geometry.")
         sys.exit(3)
-    shape = ensure_solid(shape)
+    shape = ensure_solid(_scaled(shape, UNIT))  # (what this run wrote: an input STEP says its unit, UNIT is 1)
     st = shape_stats(shape)
     Log.ok(f"STEP read in {time.perf_counter() - t0:.2f}s -> {os.path.basename(path)}  ({st['faces']:,} faces · {st['solids']} solids)")
     return shape, st
@@ -2205,7 +2351,7 @@ def write_step(shape, path: str, schema: str = "AP214IS", src: Optional[str] = N
     _iface_set("write.step.unit", "MM")
     _iface_set("write.precision.mode", "0")
     _iface_set("write.surfacecurve.mode", "1" if pcurves else "0")
-    w.Transfer(shape, STEPControl_AsIs)
+    w.Transfer(_scaled(shape, 1.0 / UNIT), STEPControl_AsIs)
     _name_step_model(w, path, src)
     if w.Write(path) != IFSelect_RetDone:
         # ⚠️ NOT A WARNING: write_step_checked reads the file back, and a file
@@ -2216,7 +2362,7 @@ def write_step(shape, path: str, schema: str = "AP214IS", src: Optional[str] = N
     Log.ok(f"Saved: {path}  ({os.path.getsize(path) / 1024:,.0f} KB)")
 
 
-def unmeshable_faces(shape, defl: float) -> List[int]:
+def unmeshable_faces(shape, defl: float, sets: Optional[Sequence[Tuple[float, float]]] = None) -> List[int]:
     """
     Faces whose triangulation (BRepMesh at deflection defl) is missing or
     doesn't cover them: triangulated area off the face's own by over 10%
@@ -2232,16 +2378,17 @@ def unmeshable_faces(shape, defl: float) -> List[int]:
     ⚠️ AND THE MESHER'S ANSWER DEPENDS ON ITS SETTINGS: the same file came
     out clean at an angular deflection of 0.5 rad and with two other cones
     at 11.9 mm2 instead of 4.3 at 0.1 (the setting tools/qa.py uses). Both
-    are tried, the triangulation cleared in between.
+    are tried, the triangulation cleared in between. sets: other (deflection,
+    angle) pairs to try instead.
     """
     bad = set()
     faces = [td_Face(f) for f in explore(shape, TopAbs_FACE)]
     areas = [face_area(f) for f in faces]
     clean = _st(_m("BRepTools").BRepTools, "Clean")
-    for ang in (0.5, 0.1):
+    for d_, ang in sets or ((defl, 0.5), (defl, 0.1)):
         try:
             clean(shape)
-            _BRepMesh.BRepMesh_IncrementalMesh(shape, float(defl), False, ang, True)
+            _BRepMesh.BRepMesh_IncrementalMesh(shape, float(d_), False, ang, True)
         except Exception:
             return [-1]
         for i, f in enumerate(faces):
@@ -2262,10 +2409,11 @@ def unmeshable_faces(shape, defl: float) -> List[int]:
     return sorted(bad)
 
 
-def _face_meshes(f, defl: float) -> bool:
+def _face_meshes(f, defl: float, ang: float = 0.3) -> bool:
     """f triangulates (BRepMesh) over its own area, within 10%."""
+    f = td_Face(f)  # (copy_shape hands back a plain TopoDS_Shape)
     try:
-        _BRepMesh.BRepMesh_IncrementalMesh(f, float(defl), False, 0.3, False)
+        _BRepMesh.BRepMesh_IncrementalMesh(f, float(defl), False, ang, False)
         tri = bt_Triangulation(f, TopLoc_Location())
     except Exception:
         return False
@@ -2353,9 +2501,37 @@ class _QuietStep:
         return False
 
 
+def _outer_shell(shape) -> int:
+    """which shell of a solid with cavities (explore order) the STEP writer
+    takes for the outer one, -1 if none; 0 without cavities"""
+    if count_sub(shape, TopAbs_SOLID) != 1 or count_sub(shape, TopAbs_SHELL) < 2:
+        return 0
+    try:
+        out = _st(_BRepClass3d.BRepClass3d, "OuterShell")(td_Solid(explore(shape, TopAbs_SOLID)[0]))
+        return next((i for i, s in enumerate(explore(shape, TopAbs_SHELL)) if s.IsSame(out)), -1)
+    except Exception:
+        return -1
+
+
 def _strip_pcurves(shape, keep: Set[int]):
     """Copy of shape without the stored pcurves, except on the faces in keep
-    (indices in explore order). Only for writing: the copy isn't valid."""
+    (indices in explore order). Only for writing: the copy isn't valid.
+    ⚠️ A PART WITH CAVITIES NEEDS SOME: the writer looks for its outer shell
+    by classifying a point, which takes the pcurves of the curved faces it
+    meets. test12 (six cavities) with five faces' alone came out EMPTY, so
+    all its faces were written with theirs: 18 MB instead of 7, and a cone
+    that then triangulated over its own hole. The first faces keep theirs
+    too, twice as many each time, until the shell found is the right one."""
+    outer, more, n = _outer_shell(shape), 0, count_sub(shape, TopAbs_FACE)
+    while True:
+        cp = _without_pcurves(shape, keep | set(range(more)))
+        if more >= n or _outer_shell(cp) == outer:
+            return cp
+        more = max(1, 2 * more)
+
+
+def _without_pcurves(shape, keep: Set[int]):
+    """the copy _strip_pcurves tries"""
     cp = copy_shape(shape)
     bb = BRep_Builder()
     for i, f in enumerate(explore(cp, TopAbs_FACE)):
@@ -2473,9 +2649,15 @@ def _wide_periodic(F) -> bool:
 def _face_strays(F, defl: float) -> bool:
     """A copy of F tessellated at defl: a triangle whose centre is off F's
     surface by more than ten times defl (the face covers a strip of its
-    surface twice and the tessellation bridges it - see _read_back_check)."""
+    surface twice and the tessellation bridges it - see _read_back_check).
+    ⚠️ AT THE FINE ANGLE TOO: test20's countersink, 1.1 turns from one end of
+    its boundary to the other, came out right at 0.12 rad and above and
+    five times its area at 0.1, whatever the deflection: its hole capped in
+    every viewer."""
     from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
 
+    if not _face_meshes(copy_shape(F), 10.0 * defl, 0.1):
+        return True
     G = td_Face(copy_shape(F))
     _st(_m("BRepTools").BRepTools, "Clean")(G)
     _BRepMesh.BRepMesh_IncrementalMesh(G, float(defl), False, 0.5, True)
@@ -2804,11 +2986,259 @@ def remove_lens_holes(shape, faces, max_dev: float, max_edges: Optional[int] = N
     return rs.Apply(shape), len(gone)
 
 
-def _mend_for_step(ri, bad, max_dev: float, v_ref: float):
+def _join_arc_ends(faces) -> int:
+    """
+    The circular arcs of these faces redrawn, in place, through ends they share
+    with the next edge (the mean of the two arcs' ends, or the other edge's)
+    and their own midpoint: how many.
+    ⚠️ TWO ARCS INTO A NARROW TIP CROSS BEFORE IT. test9's lens between an
+    r 400 and an r 82 arc, 9.6 mm long and 0.11 wide: they end 6.6e-4 mm apart
+    at the vertex, the wrong way round, and cross 0.014 before it. Ending them
+    at the crossing (fix_crossing_vertices) mended the lens and broke the
+    56 mm2 face beside it. Two circles through the same two points don't meet
+    anywhere else, and each moves by half the gap.
+    """
+    bb = BRep_Builder()
+    pt = lambda c, t: np.array([c.Value(float(t)).X(), c.Value(float(t)).Y(), c.Value(float(t)).Z()])
+    n = 0
+    for f in faces:
+        ends: List[Tuple[object, list]] = []
+        arcs = []
+        for e in explore(f, TopAbs_EDGE):
+            e = td_Edge(e)
+            c, a, b = edge_curve(e)
+            if c is None or te_FirstVertex(e).IsSame(te_LastVertex(e)):
+                continue
+            arc = BRepAdaptor_Curve(e).GetType() == GeomAbs_Circle
+            to = [None, None]
+            if arc:
+                arcs.append((e, c, a, b, to))
+            for k, (v, t) in enumerate(((te_FirstVertex(e), a), (te_LastVertex(e), b))):
+                slot = next((x for x in ends if x[0].IsSame(v)), None)
+                if slot is None:
+                    slot = (v, [])
+                    ends.append(slot)
+                slot[1].append((pt(c, t), arc, to, k))
+        for v, lst in ends:
+            if len(lst) != 2:
+                continue
+            fixed = [q for q, arc, _, _ in lst if not arc]
+            q = fixed[0] if len(fixed) == 1 else 0.5 * (lst[0][0] + lst[1][0])
+            if np.linalg.norm(lst[0][0] - lst[1][0]) <= float(bt_Tolerance(v)):
+                for _, _, to, k in lst:
+                    to[k] = q
+        for e, c, a, b, to in arcs:
+            P0, M, P1 = (to[0] if to[0] is not None else pt(c, a)), pt(c, 0.5 * (a + b)), (to[1] if to[1] is not None else pt(c, b))
+            d = max(float(np.linalg.norm(P0 - pt(c, a))), float(np.linalg.norm(P1 - pt(c, b))))
+            u, w = P0 - M, P1 - M
+            x = np.cross(u, w)
+            xx = float(x @ x)
+            if d <= 1e-9 or xx < 1e-20:
+                continue
+            C = M + np.cross(float(u @ u) * w - float(w @ w) * u, x) / (2.0 * xx)
+            ax = np.cross(P0 - C, M - C)
+            ax /= np.linalg.norm(ax)
+            r = float(np.linalg.norm(M - C))
+            ex = (P0 - C) / np.linalg.norm(P0 - C)
+            ey = np.cross(ax, ex)
+            th = math.atan2(float((P1 - C) @ ey), float((P1 - C) @ ex)) % (2.0 * math.pi)
+            # (the start stays at the parameter it had: the pcurves go by it)
+            ex = math.cos(a) * ex - math.sin(a) * ey
+            circ = Geom_Circle(gp_Ax2(gp_Pnt(*map(float, C)), gp_Dir(*map(float, ax)), gp_Dir(*map(float, ex))), r)
+            if max(float(np.linalg.norm(pt(circ, a) - P0)), float(np.linalg.norm(pt(circ, a + th) - P1)), float(np.linalg.norm(pt(circ, a + 0.5 * th) - M))) > 2.0 * d + 1e-7:
+                continue
+            bb.UpdateEdge(e, circ, float(bt_Tolerance(e)) + 2.0 * d)
+            bb.Range(e, float(a), float(a + th))
+            n += 1
+    return n
+
+
+def _border_length(face) -> float:
+    return sum(edge_length(td_Edge(e)) for e in explore(face, TopAbs_EDGE) if not bt_Degenerated(td_Edge(e)))
+
+
+def _thinner(face, width: float) -> bool:
+    """narrower than width on average (twice its area over its border)"""
+    return 2.0 * face_area(face) < width * _border_length(face)
+
+
+def _flat_cut(P: np.ndarray, Q: np.ndarray) -> Optional[List[Tuple[int, int, int]]]:
+    """
+    The polygon P (its corners in space, in turn; Q: the same on a sheet, counterclockwise) cut into triangles along its
+    diagonals: as few as can be upside down on the sheet (none where the polygon doesn't cross itself, and then they
+    cover it once), as thick as can be. None if one has no thickness at all.
+    """
+    n = len(P)
+    if n < 3:
+        return None
+    cost = np.full((n, n), math.inf)
+    cut = np.zeros((n, n), int)
+    cost[np.arange(n - 1), np.arange(1, n)] = 0.0
+    for s in range(2, n):
+        for i in range(n - s):
+            j, k = i + s, np.arange(i + 1, i + s)
+            a = (Q[k, 0] - Q[i, 0]) * (Q[j, 1] - Q[i, 1]) - (Q[k, 1] - Q[i, 1]) * (Q[j, 0] - Q[i, 0])
+            side = np.maximum(np.maximum(np.linalg.norm(P[k] - P[i], axis=1), np.linalg.norm(P[j] - P[k], axis=1)), np.linalg.norm(P[j] - P[i]))
+            thick = np.linalg.norm(np.cross(P[k] - P[i], P[j] - P[i]), axis=1) / np.maximum(side, 1e-300)
+            c = np.where(thick > 1e-7, np.where(a > 0.0, 1.0, 1e4) / np.maximum(thick, 1e-300), math.inf) + cost[i, k] + cost[k, j]
+            m = int(np.argmin(c))
+            cost[i, j], cut[i, j] = c[m], k[m]
+    if not math.isfinite(cost[0, n - 1]):
+        return None
+    out, todo = [], [(0, n - 1)]
+    while todo:
+        i, j = todo.pop()
+        if j - i > 1:
+            k = int(cut[i, j])
+            out.append((i, k, j))
+            todo += [(i, k), (k, j)]
+    return out
+
+
+def _wire_loops(F) -> Optional[list]:
+    """the border of a face of one wire as loops of (edge, its first vertex, its end) passing by each vertex once - a
+    wire that touches itself comes apart in as many; None if it isn't closed or an edge is in it twice"""
+    vm = TopTools_IndexedMapOfShape()
+    es = []
+    for e in explore(F, TopAbs_EDGE):
+        e = td_Edge(e)
+        if bt_Degenerated(e):
+            continue
+        a, b = te_FirstVertex(e), te_LastVertex(e)
+        if e.Orientation() == TopAbs_REVERSED:
+            a, b = b, a
+        if any(e.IsSame(x[0]) for x in es):
+            return None
+        es.append((e, vm.Add(a), vm.Add(b)))
+    if count_sub(F, TopAbs_WIRE) != 1 or len(es) < 3:
+        return None
+    left, cur, loops, trail = list(range(1, len(es))), 0, [], []
+    while True:
+        trail.append(cur)
+        end = es[cur][2]
+        t = next((k for k, q in enumerate(trail) if es[q][1] == end), None)
+        if t is not None:
+            loops.append([es[q] for q in trail[t:]])
+            trail = trail[:t]
+        nxt = [q for q in left if es[q][1] == end]
+        if not nxt:
+            break
+        cur = min(nxt, key=lambda q: (q - cur) % len(es))
+        left.remove(cur)
+    return loops if not left and not trail else None
+
+
+def _flat_again(shape, faces, max_dev: float):
+    """
+    These faces of the part, slivers with a border of straight edges, as flat triangles between the vertices of that
+    border: (part, how many).
+    """
+    Curve2d, OnSurf = _m("BRepAdaptor").BRepAdaptor_Curve2d, _m("GeomAPI").GeomAPI_ProjectPointOnSurf
+    bb, rs, n = BRep_Builder(), BRepTools_ReShape(), 0
+    for F in faces:
+        F = td_Face(F)
+        loops = _wire_loops(F)
+        if loops is None or any(len(L) < 3 for L in loops):
+            continue
+        if any(BRepAdaptor_Curve(e).GetType() != GeomAbs_Line for L in loops for e, _, _ in L):
+            continue
+        srf, sgn = BRep_Tool.Surface_s(F), -1.0 if F.Orientation() == TopAbs_REVERSED else 1.0
+        made = []
+        for L in loops:
+            V = [te_LastVertex(e) if e.Orientation() == TopAbs_REVERSED else te_FirstVertex(e) for e, _, _ in L]
+            P = np.array([vpos(v) for v in V])
+            ends = []
+            for e, _, _ in L:
+                c = Curve2d(e, F)
+                q = [c.Value(c.FirstParameter()), c.Value(c.LastParameter())]
+                ends.append([(x.X(), x.Y()) for x in (q[::-1] if e.Orientation() == TopAbs_REVERSED else q)])
+            E = np.array(ends)
+            Q = 0.5 * (E[:, 0] + np.roll(E[:, 1], 1, axis=0))
+            tri = _flat_cut(P, Q * np.array([sgn, 1.0]))
+            if tri is None:
+                break
+            for i, j, _ in ((i, j, k) for a, b, c in tri for i, j, k in ((a, b, c), (b, c, a), (c, a, b)) if abs(i - j) not in (1, len(P) - 1)):
+                pr = OnSurf(gp_Pnt(*map(float, 0.5 * (P[i] + P[j]))), srf)
+                if pr.NbPoints() and pr.LowerDistance() > max_dev:
+                    tri = None
+                    break
+            if tri is None:
+                break
+            sides = {}
+            for k, (e, _, _) in enumerate(L):
+                sides[(k, (k + 1) % len(L))] = e
+            for t in tri:
+                w = TopoDS_Wire()
+                bb.MakeWire(w)
+                for i, j in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+                    e = sides.get((i, j))
+                    if e is None:
+                        e = BRepBuilderAPI_MakeEdge(td_Vertex(V[i].Oriented(TopAbs_FORWARD)), td_Vertex(V[j].Oriented(TopAbs_FORWARD))).Edge()
+                        sides[(j, i)] = td_Edge(e.Reversed())
+                    bb.Add(w, e)
+                w.Closed(True)
+                nrm = np.cross(P[t[1]] - P[t[0]], P[t[2]] - P[t[0]])
+                f = BRepBuilderAPI_MakeFace(_gp.gp_Pln(gp_Pnt(*map(float, P[t[0]])), gp_Dir(*map(float, nrm))), w, False).Face()
+                made.append(f)
+        else:
+            if made and not any(check_detail(f) for f in made):
+                C = TopoDS_Compound()
+                bb.MakeCompound(C)
+                for f in made:
+                    bb.Add(C, f)
+                rs.Replace(F, C)
+                n += 1
+    return (rs.Apply(shape), n) if n else (shape, 0)
+
+
+def _came_back(shape, broken: Sequence[np.ndarray], width: float) -> list:
+    """for each broken face of the file (its vertices) the part's face it was, most of the vertices of each on the
+    other's; None if there is none"""
+    from scipy.spatial import cKDTree
+
+    faces = [(td_Face(f), face_vertices(f)) for f in explore(shape, TopAbs_FACE)]
+    got = []
+    for V in broken:
+        lo, hi = V.min(axis=0) - width, V.max(axis=0) + width
+        tree, best = cKDTree(V), (0.5, None)
+        for f, W in faces:
+            if (W.min(axis=0) < lo).any() or (W.max(axis=0) > hi).any():
+                continue
+            m = min(float((tree.query(W)[0] < 0.25 * width).mean()), float((cKDTree(W).query(V)[0] < 0.25 * width).mean()))
+            if m > best[0]:
+                best = (m, f)
+        got.append(best[1])
+    return got
+
+
+def _flat_slivers(shape, broken: Sequence[np.ndarray], width: float):
+    """
+    ⚠️ THINNER THAN THE TOLERANCE, A FACE IS NOTHING BUT TROUBLE. Where test19's triangles fold on themselves the
+    segmentation laid a free-form sheet on 44 of them, 0.5 mm long and 3e-4 wide, its two rims crossing: valid in memory
+    under its vertices' tolerances, never again once written, whatever was done to the arcs around it - and for its
+    0.0004 mm2 the whole part was converted again the other way. The CAD has no face thinner than the tolerance: the
+    broken ones go back to flat triangles, each valid by itself. Returns (part, how many).
+    """
+    # (a triangle stays: there is nothing simpler to make of it)
+    slivers = []
+    for f in _came_back(shape, broken, width):
+        if f is not None and len(face_vertices(f)) > 3 and _thinner(f, width) and not any(f.IsSame(g) for g in slivers):
+            slivers.append(f)
+    new, n = _flat_again(shape, slivers, 2.0 * width) if slivers else (shape, 0)
+    if not n:
+        return shape, 0
+    v = shape_volume(shape)
+    if not is_valid(new) or count_free_edges(new) > count_free_edges(shape) or abs(shape_volume(new) - v) > max(1e-4 * abs(v), 1e-3):
+        Log.debug(f"{n} slivers as flat triangles refused: {', '.join(check_detail(new, 3)) or 'open, or another volume'}")
+        return shape, 0
+    return new, n
+
+
+def _mend_for_step(ri, bad, max_dev: float, v_ref: float, part=None):
     """
     The part AS READ BACK (ri), with the faces that came back invalid (bad:
     indices in ri) mended: vertices moved to their edges' crossing, lens
-    slivers removed. It works on what the reader sees - its own curves and
+    slivers removed (part: the one in memory). It works on what the reader sees - its own curves and
     ranges - rather than on the part in memory, whose tolerances hid the
     problem. None unless it leaves fewer invalid faces, no new one, no free
     edge and the volume of the part in memory (v_ref).
@@ -2839,9 +3269,13 @@ def _mend_for_step(ri, bad, max_dev: float, v_ref: float):
             # and the file itself reads back 1-2 mm3 off the part in memory,
             # 5e-5 - a face turned inside out costs 70 on test12, 1000 on
             # test14)
-            v1 = shape_volume(cp) if b1 == 0 else v_ref
-            if b1 >= b0 or f1 > f0 or abs(v1 - v_ref) > max(1e-4 * abs(v_ref), 1e-3):
-                Log.debug(f"STEP mending refused: invalid faces {b0} -> {b1}, free edges {f0} -> {f1}, volume {v_ref:.4f} -> {v1:.4f}")
+            v0 = v_ref
+            v1 = shape_volume(cp) if b1 == 0 else v0
+            if part is not None and abs(v1 - v0) > max(1e-4 * abs(v0), 1e-3):
+                # (the default integral's noise: test19 read 15563.8 for 15561.2, both 15551.2 - as in snap_arcs)
+                v0, v1 = shape_volume_exact(part), shape_volume_exact(cp)
+            if b1 >= b0 or f1 > f0 or abs(v1 - v0) > max(1e-4 * abs(v0), 1e-3):
+                Log.debug(f"STEP mending refused: invalid faces {b0} -> {b1}, free edges {f0} -> {f1}, volume {v0:.4f} -> {v1:.4f}")
                 continue
             Log.debug(f"STEP mending: {n} vertices moved to their edges' crossing, {nl} lens slivers and lone facets removed, invalid faces {b0} -> {b1}")
             return cp
@@ -2914,6 +3348,9 @@ def _close_pcurve_gaps(f) -> int:
             continue
         try:
             ad = BRepAdaptor_Curve2d(e, f)
+            # (a seam has two pcurves on f, and UpdateEdge would leave it one)
+            if _st(BRep_Tool, "IsClosed")(e, f):
+                return 0
         except Exception:
             return 0
         a, b = ad.FirstParameter(), ad.LastParameter()
@@ -2962,6 +3399,48 @@ def _close_pcurve_gaps(f) -> int:
             bld.UpdateEdge(e, c, f, bt_Tolerance(e))
         return 0
     return n
+
+
+def _close_reader_gaps(shape, ri, defl: float):
+    """
+    (copy of shape with the pcurves' ends closed on the faces that need it,
+    those faces), or None: the faces of ri, the file read back, that don't
+    triangulate at one of the settings a viewer may use, and do once their
+    gaps are closed and their pcurves written (each tried alone in a file of
+    its own).
+    ⚠️ NOT ONLY WHERE IT SHOWS AT ONE SETTING, NOR ONLY B-SPLINES. test19's
+    0.94 mm2 patch read back with four degenerated edges triangulated at
+    the deflection of the check and at no other; test20's torus bands failed
+    in memory already, their pcurves 7e-4 apart at the vertices, and were set
+    down as nothing to do with the file.
+    """
+    A, B = explore(shape, TopAbs_FACE), explore(ri, TopAbs_FACE)
+    if len(A) != len(B):
+        return None
+    sets = ((defl, 0.5), (defl, 0.1), (5.0 * defl, 0.1), (10.0 * defl, 0.3), (20.0 * defl, 0.1))
+
+    def score(f) -> int:
+        return sum(_face_meshes(copy_shape(f), d_, a_) for d_, a_ in sets)
+
+    todo = []
+    with _QuietStep() as q:
+        for i in unmeshable_faces(ri, defl, sets):
+            if not 0 <= i < len(A):
+                continue
+            g = td_Face(copy_shape(A[i]))
+            if not _close_pcurve_gaps(g):
+                continue
+            back = q.round_trip(g, pcurves=True)
+            if back is not None and len(back) == 1 and score(back[0]) > score(B[i]):
+                todo.append(i)
+    if not todo:
+        return None
+    out = copy_shape(shape)
+    F = explore(out, TopAbs_FACE)
+    done = {i for i in todo if _close_pcurve_gaps(td_Face(F[i]))}
+    if not done or count_free_edges(out) > count_free_edges(shape) or (is_valid(shape) and not is_valid(out)):
+        return None
+    return out, done
 
 
 def write_step_checked(shape, path: str, src: Optional[str] = None, pcurves: bool = False):
@@ -3018,6 +3497,16 @@ def write_step_checked(shape, path: str, src: Optional[str] = None, pcurves: boo
         return r_
 
     ri = wr(shape)
+    closed = _close_reader_gaps(shape, ri, defl) if ri is not None and is_valid(ri) else None
+    if closed is not None:
+        whole, (sh_c, done) = shape, closed  # (whole kept alive: frag goes by id)
+        frag[id(sh_c)] = fragile(whole) | done
+        ri_c = wr(sh_c)
+        if count_sub(ri_c, TopAbs_FACE) == count_sub(ri, TopAbs_FACE) and is_valid(ri_c) and count_free_edges(ri_c) <= count_free_edges(ri):
+            Log.info(f"{len(done)} faces written with their pcurves closed at the vertices: read back with gaps, they don't mesh")
+            shape, ri = sh_c, ri_c
+        else:
+            ri = wr(whole)
     # (only the faces that triangulate worse than in memory: a few did
     # already, and the pcurves aren't what's wrong with them)
     base_bad = set(unmeshable_faces(copy_shape(shape), defl))
@@ -3037,7 +3526,7 @@ def write_step_checked(shape, path: str, src: Optional[str] = None, pcurves: boo
     # kept only if the part stays valid, closed, of the same volume, and
     # the file reads back better.
     if sc[0] == 1 and bad and is_valid(shape):
-        fixed = _mend_for_step(ri, bad, 10.0 * defl, shape_volume(shape))
+        fixed = _mend_for_step(ri, bad, 10.0 * defl, shape_volume(shape), shape)
         if fixed is not None:
             ri_f = wr(fixed)
             base_f = set(unmeshable_faces(copy_shape(fixed), defl))
@@ -3048,6 +3537,39 @@ def write_step_checked(shape, path: str, src: Optional[str] = None, pcurves: boo
                 Log.info(f"the file read back with {why}: vertices and slivers mended, now " + (why_f or "faithful"))
                 shape, ri, sc, why, bad, base_bad = fixed, ri_f, sc_f, why_f, bad_f, base_f
                 mended = True
+                if sc == (0, 0, 0):
+                    return ri
+            else:
+                wr(shape)
+    # (still invalid: arcs that cross before their common vertex, see
+    # _join_arc_ends. Judged only once written and read back - the pcurves
+    # next door still follow the old arcs - and again on what comes back:
+    # test9's twin lens on the other side only broke in the second file)
+    if sc[0] == 1 and bad and is_valid(shape):
+        # (from the file: _mend_for_step works on ri in place)
+        cur, cp = read_step(path)[0], None
+        left, v0 = {i for i, f in enumerate(explore(cur, TopAbs_FACE)) if not is_valid(f)}, shape_volume(cur)
+        for _ in range(3):
+            nxt = copy_shape(cur)
+            F = explore(nxt, TopAbs_FACE)
+            if not _join_arc_ends([td_Face(F[i]) for i in sorted(left) if 0 <= i < len(F)]):
+                break
+            cp, cur = nxt, wr(nxt)
+            left = {i for i, f in enumerate(explore(cur, TopAbs_FACE)) if not is_valid(f)}
+            if not left:
+                break
+        if cp is not None:
+            sc_c = (1, 0, 0)
+            # (1e-3: a face inside out costs 1.6e-3 and more, and BRepGProp's
+            # integral moved by 2e-4 on test9 with a mere rewriting)
+            if not left and is_valid(cur) and abs(shape_volume(cur) - v0) <= 1e-3 * abs(v0):
+                base_c = set(unmeshable_faces(copy_shape(cp), defl))
+                sc_c, why_c, bad_c = _read_back_check(cp, cur, base_c, defl, mended=True)
+                if count_free_edges(cur) > count_free_edges(shape):
+                    sc_c = (1, 0, 0)
+            if sc_c[0] == 0:
+                Log.info(f"the file read back with {why}: arcs crossing next to their vertex redrawn through common ends, now " + (why_c or "faithful"))
+                shape, ri, sc, why, bad, base_bad, mended = cp, cur, sc_c, why_c, bad_c, base_c, True
                 if sc == (0, 0, 0):
                     return ri
             else:
@@ -3515,6 +4037,29 @@ def removable_vertices(shape, lin_tol: float, planar_only: bool = False):
     return keep, len(removable)
 
 
+def _fix_invalid_faces(shape, lt: float):
+    """ShapeFix_Face on the faces BRepCheck rejects and nothing else, on a copy. None if it can't be done."""
+    try:
+        m = copy_shape(shape)
+        ctx = _m("ShapeBuild").ShapeBuild_ReShape()
+        for f in explore(m, TopAbs_FACE):
+            f = td_Face(f)
+            if check_detail(f):
+                sf = _ShapeFix.ShapeFix_Face(f)
+                sf.SetContext(ctx)
+                sf.SetPrecision(1e-7)
+                sf.SetMaxTolerance(max(lt, 1e-6))
+                sf.Perform()
+                r = sf.Result()
+                if r is not None and not r.IsNull() and not r.IsSame(f):
+                    ctx.Replace(f, r)
+        out = ctx.Apply(m)
+        return None if out is None or out.IsNull() else out
+    except Exception as ex:
+        Log.debug(f"ShapeFix on the invalid faces failed: {type(ex).__name__}: {ex}")
+        return None
+
+
 def recompute_tolerances(shape) -> float:
     """
     Tolerances RECOMPUTED from the real geometry (vertex-plane, vertex-curve,
@@ -3688,7 +4233,7 @@ def phase_a(shape, lin_tol: Optional[float] = None, ang_tol_deg: float = 0.005, 
     t0 = time.perf_counter()
     stato: Dict[str, object] = {}
 
-    def _attempt(block_pts, planar_only=False):
+    def _attempt(block_pts, planar_only=False, open_pts=None):
         """
         ⚠️ WORKING ON A COPY. refit_face_planes, ShapeFix and
         recompute_tolerances modify planes, edges and vertices IN PLACE,
@@ -3696,14 +4241,21 @@ def phase_a(shape, lin_tol: Optional[float] = None, ang_tol_deg: float = 0.005, 
         copy, after a failed attempt the original is ruined too (measured:
         the input shape, after the round trip, also came out invalid) and
         there's no way to step back.
-        block_pts = points inside the planar groups NOT to merge.
+        block_pts = points inside the planar groups NOT to merge;
+        open_pts = the vertices of the free edges a merge left: the groups
+        with a facet that has all its own among them (the face that went
+        missing) aren't merged either.
         """
         work = copy_shape(originale) if base_ok else originale
         V, fv, nrm, areas, emap, fmap, e_faces = face_arrays(work)
         diag = float(np.linalg.norm(V.max(axis=0) - V.min(axis=0))) if len(V) else 1.0
         # (a fifth of the vertex tolerance: with it where the mesh raises it)
         lt = lin_tol if lin_tol is not None else max(1e-5, 2e-6 * diag) * max(1.0, TOL_FACTOR)
-        bar = texture_barrier(V, fv, nrm, areas, e_faces) if use_barrier else None
+        if KNOWN:  # (the borders of the CAD's faces, all of them and no other)
+            own = known_owner([td_Face(fmap.FindKey(i + 1)) for i in range(len(fv))], [V[idx] for idx in fv], nrm, areas)
+            bar = np.array([len(fs) == 2 and own[fs[0]] != own[fs[1]] for fs in e_faces], dtype=bool)
+        else:
+            bar = texture_barrier(V, fv, nrm, areas, e_faces) if use_barrier else None
         lab = planar_clusters(V, fv, nrm, areas, e_faces, lt, barrier=bar)
         cen = np.array([V[idx].mean(axis=0) if len(idx) else np.zeros(3) for idx in fv])
         bloccati = set()
@@ -3722,6 +4274,11 @@ def phase_a(shape, lin_tol: Optional[float] = None, ang_tol_deg: float = 0.005, 
                     _, _, Vt = np.linalg.svd(W - q, full_matrices=False)
                     inside = np.all((cen >= lo) & (cen <= hi), axis=1) & (np.abs((cen - q) @ Vt[-1]) <= 2 * lt)
                     bloccati.update(int(x) for x in np.unique(lab[inside]))
+        if open_pts is not None and len(open_pts):
+            from scipy.spatial import cKDTree
+
+            at_ = cKDTree(open_pts).query(V)[0] <= lt
+            bloccati.update(int(lab[i]) for i, idx in enumerate(fv) if len(idx) and at_[list(idx)].all())
         keep = []
         for k, fs in enumerate(e_faces):
             if len(fs) != 2 or lab[fs[0]] != lab[fs[1]] or int(lab[fs[0]]) in bloccati:
@@ -3730,7 +4287,7 @@ def phase_a(shape, lin_tol: Optional[float] = None, ang_tol_deg: float = 0.005, 
             Log.info(
                 f"Planar groups (vertices within {lt:.1e} mm of the plane): "
                 f"{len(np.unique(lab)):,} · edges locked {len(keep):,}"
-                f"{'' if bar is None else f' · of which {int(bar.sum()):,} are CAD edges (texture)'}"
+                f"{'' if bar is None else f' · of which {int(bar.sum()):,} are CAD edges'}"
                 f"   [{time.perf_counter() - t0:.2f}s]"
             )
         m = _unify(work, False, True, lt, 6.0, keep=keep)
@@ -3779,9 +4336,23 @@ def phase_a(shape, lin_tol: Optional[float] = None, ang_tol_deg: float = 0.005, 
             # B-spline over the same contour, the two a closed lens - ten
             # shells in the solid, no free edge, no invalid face, and the
             # whole merge thrown away. Neither more shells nor more faces.
+            # ⚠️ ...OR BLOW UP A TOLERANCE, whatever SetMaxTolerance says: on
+            # test19 a closed r 3.2 circle between a torus and a B-spline got
+            # a pcurve starting half a turn away and 6.45 mm of tolerance to
+            # cover it - "valid", 4% of the volume gone, and the next phases
+            # built on it (the installed version's first pass came out open).
+            # Then the fix goes only to the faces that need it: without any,
+            # one 3e-5 mm2 plane stayed invalid and the merge was thrown away.
             if fixed is not None and not fixed.IsNull():
-                if (count_free_edges(fixed) <= count_free_edges(m) and count_sub(fixed, TopAbs_SHELL) <= count_sub(m, TopAbs_SHELL)
-                        and count_sub(fixed, TopAbs_FACE) <= count_sub(m, TopAbs_FACE)):
+                cap = 10.0 * max(max_tolerance(m), lt)
+                same = lambda s_: (count_free_edges(s_) <= count_free_edges(m) and count_sub(s_, TopAbs_SHELL) <= count_sub(m, TopAbs_SHELL)
+                                   and count_sub(s_, TopAbs_FACE) <= count_sub(m, TopAbs_FACE))
+                ok_ = same(fixed)
+                if ok_ and max_tolerance(fixed) > cap:
+                    fixed = _fix_invalid_faces(m, lt)
+                    ok_ = fixed is not None and same(fixed) and max_tolerance(fixed) <= cap
+                    Log.debug(f"ShapeFix was blowing up a tolerance: {'done on the invalid faces alone' if ok_ else 'discarded'}")
+                if ok_:
                     m = fixed
                 else:
                     # ⚠️ AND WITHOUT IT THE TOLERANCES ARE THE OLD ONES. The
@@ -3825,9 +4396,9 @@ def phase_a(shape, lin_tol: Optional[float] = None, ang_tol_deg: float = 0.005, 
     # defect. But throwing away the WHOLE merge for a single face is
     # disproportionate: we retry, blocking only the planar groups the bad
     # faces came from, and only give up if that isn't enough.
+    guasti = []
+    planar_only = False
     if base_ok and not is_valid(merged):
-        guasti = []
-        planar_only = False
         for _ in range(3):
             nuovi = []
             curved = 0
@@ -3854,6 +4425,20 @@ def phase_a(shape, lin_tol: Optional[float] = None, ang_tol_deg: float = 0.005, 
             after0 = shape_stats(originale)
             Log.ok(f"Output   : {after0['faces']:,} faces (no merge)   [{time.perf_counter() - t0:.2f}s]")
             return originale, before, after0
+    # ⚠️ NOR OPEN IT. UnifySameDomain can drop a sliver face altogether: on
+    # test20 a 0.05 x 0.001 mm one between two merged faces went, and its
+    # four edges stayed free - a part that no later phase can close, "not
+    # valid" to every reader. Done again with that face's group left alone,
+    # and kept if the shell opens less.
+    n_open = count_free_edges(merged)
+    if base_ok and n_open > free0:
+        em_, _, ef_ = face_edges_map(merged)
+        pts_ = [q for k, fs in enumerate(ef_) if len(fs) == 1 for q in edge_endpoints(td_Edge(em_.FindKey(k + 1)))]
+        again = _attempt(guasti, planar_only, np.array(pts_, float).reshape(-1, 3)) if pts_ else merged
+        n_again = count_free_edges(again)
+        if n_again < n_open and (is_valid(again) or not is_valid(merged)):
+            Log.info(f"The merge had opened the shell ({n_open} free edges): done again without the slivers it dropped, now {n_again}")
+            merged = again
     worst = recompute_tolerances(merged)
     merged = ensure_solid(merged)
     dt = time.perf_counter() - t0
@@ -5544,6 +6129,7 @@ class SplineSurf:
         self.ku, self.kv = np.asarray(ku, float), np.asarray(kv, float)
         # (only the basis functions that don't vanish: see _bs_local_d1)
         self.local = local
+        self.own = None  # (the nodes of the grid that are the face's: see keep_near)
         nu, nv = self.poles.shape[:2]
         # SurfParam reads a frame for FREE; only FreeForm's uv() uses it
         self.C = self.poles.reshape(-1, 3).mean(axis=0)
@@ -5556,8 +6142,25 @@ class SplineSurf:
         gv = np.linspace(self.kv[0], self.kv[-1], max(6 * nv, 60))
         GU, GV = np.meshgrid(gu, gv, indexing="ij")
         self._gu, self._gv = GU.ravel(), GV.ravel()
+        if self.own is not None:
+            self._gu, self._gv = self._gu[self.own], self._gv[self.own]
         self._gp = self.point(self._gu, self._gv)
         self._tree = None
+
+    def keep_near(self, W: np.ndarray) -> None:
+        """
+        The nodes uv() starts from, only those by the points W of (u, v), the face's own.
+        ⚠️ PAST ITS BORDER A SHEET IS NOBODY'S. It goes on by a twentieth of the face, holding nothing, and may fold back
+        over it: a whole edge of test19's face 38 (1.7 mm2) was laid on such a fold, half the sheet away from the ends of
+        the edges beside it, and the face was invalid.
+        """
+        from scipy.spatial import cKDTree
+
+        h = np.array([(k[-1] - k[0]) / max(n - _BS_DEG, 1) for k, n in ((self.ku, self.poles.shape[0]), (self.kv, self.poles.shape[1]))])
+        self.own = None
+        self._grid()
+        self.own = cKDTree(W / h).query(np.c_[self._gu, self._gv] / h)[0] < 0.75
+        self._grid()
 
     # ⚠️ PICKLED WITHOUT ITS PROJECTION GRID. The grid uv() starts from
     # (tens of thousands of samples) and the KD-tree over it were 17 of the
@@ -5574,6 +6177,7 @@ class SplineSurf:
 
     def __setstate__(self, d):
         self.__dict__.update(d)
+        self.own = d.get("own")
         self._grid()
 
     def _eval(self, u, v, der: bool = True):
@@ -5608,10 +6212,24 @@ class SplineSurf:
             from scipy.spatial import cKDTree
 
             self._tree = cKDTree(self._gp)
-        _, k = self._tree.query(P)
+        d0, k = self._tree.query(P)
         u, v = self._gu[k].copy(), self._gv[k].copy()
         if getattr(self, "local", False) and _ss_uv_nb is not None:
-            return _ss_uv_nb(np.ascontiguousarray(P), u, v, self.poles, self.ku, self.kv, _BS_DEG, iters)
+            u, v = _ss_uv_nb(np.ascontiguousarray(P), u, v, self.poles, self.ku, self.kv, _BS_DEG, iters)
+            # ⚠️ NEWTON CAN END ANYWHERE. On a sheet whose (u, v) lean, as they do near the rim of a long face, a step out
+            # of the domain is clipped to its edge and stays there: of a chord of test19 0.0003 off its sheet every other
+            # sample read 0.04 to 0.07, and the face (251 triangles, 0.8 mm2) was refused for it. A foot point the way to
+            # its point still leaves along the surface is sought again, downhill from the same node.
+            S, Su, Sv = self._eval(u, v)
+            r = P - S
+            g = np.zeros((2, len(P)))
+            for t, D, x, k_ in ((g[0], Su, u, self.ku), (g[1], Sv, v, self.kv)):
+                t[:] = np.einsum("ij,ij->i", r, D) / np.maximum(np.linalg.norm(D, axis=1), 1e-300)
+                t[(x <= k_[0]) & (t < 0.0) | (x >= k_[-1]) & (t > 0.0)] = 0.0  # (nowhere to go)
+            lost = np.nonzero((np.abs(g).max(axis=0) > 1e-7) | (np.linalg.norm(r, axis=1) > d0 + 1e-9))[0]
+            if len(lost):
+                u[lost], v[lost] = self.uv_from(P[lost], self._gu[k[lost]], self._gv[k[lost]])
+            return u, v
         for _ in range(iters):
             S, Su, Sv = self._eval(u, v)
             r = P - S
@@ -5628,6 +6246,60 @@ class SplineSurf:
             v = np.clip(v + dv, self.kv[0], self.kv[-1])
             if max(float(np.abs(du).max()), float(np.abs(dv).max())) < 1e-13:
                 break
+        return u, v
+
+    def uv_from(self, P: np.ndarray, u: np.ndarray, v: np.ndarray, iters: int = 40):
+        """the foot points downhill from (u, v), never further off than there (Levenberg-Marquardt, each point its own)"""
+        u, v = u.copy(), v.copy()
+        lam = np.full(len(P), 1e-4)
+        S, Su, Sv = self._eval(u, v)
+        r = P - S
+        f = np.einsum("ij,ij->i", r, r)
+        for _ in range(iters):
+            a11, a12, a22 = (np.einsum("ij,ij->i", x, y) for x, y in ((Su, Su), (Su, Sv), (Sv, Sv)))
+            b1, b2 = np.einsum("ij,ij->i", Su, r), np.einsum("ij,ij->i", Sv, r)
+            a11, a22 = a11 * (1.0 + lam) + 1e-300, a22 * (1.0 + lam) + 1e-300
+            det = np.maximum(a11 * a22 - a12 * a12, 1e-300)
+            u1, v1 = u + (a22 * b1 - a12 * b2) / det, v + (a11 * b2 - a12 * b1) / det
+            cu, cv = np.clip(u1, self.ku[0], self.ku[-1]), np.clip(v1, self.kv[0], self.kv[-1])
+            # (a step out of the domain goes on along its edge)
+            u1, v1 = (np.where(cv != v1, np.clip(u + (b1 - a12 * (cv - v)) / a11, self.ku[0], self.ku[-1]), cu),
+                      np.where(cu != u1, np.clip(v + (b2 - a12 * (cu - u)) / a22, self.kv[0], self.kv[-1]), cv))
+            step = float(np.maximum(np.abs(u1 - u), np.abs(v1 - v)).max())
+            S1, Su1, Sv1 = self._eval(u1, v1)
+            r1 = P - S1
+            f1 = np.einsum("ij,ij->i", r1, r1)
+            ok = f1 < f
+            u, v, f = np.where(ok, u1, u), np.where(ok, v1, v), np.where(ok, f1, f)
+            r, Su, Sv = (np.where(ok[:, None], a, b) for a, b in ((r1, r), (Su1, Su), (Sv1, Sv)))
+            lam = np.where(ok, 0.1 * lam, 10.0 * lam + 1e-6)
+            if step < 1e-13:
+                break
+        return u, v
+
+    def uv_along(self, P: np.ndarray, u: np.ndarray, v: np.ndarray):
+        """
+        The foot points (u, v) of a curve's points P in turn. Where they jump - the sheet passes twice within a hair of the
+        curve, and the nearer of the two is not always the same - they are found again one after the other from one end
+        (a vertex, on the sheet), if that comes to the other end's own; else left as they are.
+        """
+        n = len(P)
+        W = np.c_[u, v]
+        if n < 4:
+            return u, v
+        step = max(float(np.median(np.linalg.norm(np.diff(W, axis=0), axis=1))), 1e-9)
+        if float(np.linalg.norm(W[2:] - 2.0 * W[1:-1] + W[:-2], axis=1).max()) <= step:
+            return u, v
+        lo, hi = np.array([self.ku[0], self.kv[0]]), np.array([self.ku[-1], self.kv[-1]])
+        for way in (1, -1):
+            Q, G = P[::way], W[::way].copy()
+            end = G[-1].copy()
+            for k in range(1, n):
+                x = np.clip(2.0 * G[k - 1] - G[k - 2] if k > 1 else G[0], lo, hi)
+                G[k] = np.concatenate(self.uv_from(Q[k: k + 1], x[:1], x[1:]))
+            if float(np.linalg.norm(G[-1] - end)) <= 0.5 * step:
+                G = G[::way]
+                return G[:, 0].copy(), G[:, 1].copy()
         return u, v
 
     def _frame(self, u, v):
@@ -6388,6 +7060,420 @@ def _pt_tri_dist(Q: np.ndarray, T: np.ndarray, J: np.ndarray) -> np.ndarray:
 
     d = np.minimum(np.minimum(d_in, seg(A, B)), np.minimum(seg(B, C), seg(C, A)))
     return d.min(axis=1)
+
+
+# --- 5.3d  one sheet over a known face ----------------------------------------
+#
+# ⚠️ A FACE KNOWN WHOLE IS ONE SHEET, HOLES AND ALL. fit_fill was made for pieces the segmentation puts together: on the
+# facets as Phase A merged them (a polygon cut in a fan: a concave one has triangles turned over, and the patch was
+# refused for its own normals), a ring of them cut in two before anything was tried. With the CAD's faces told by the
+# file (known_faces) the triangles are the exporter's own and all on one surface: laid flat - on their mean plane, by
+# the screw that sweeps them, conformally, on a rectangle - and fitted by sparse least squares on ever finer grids, the
+# parameters moved to where the surface has the points. Of 1,329 free-form faces of test12, 14, 19 and 20 it holds
+# 1,318 in one sheet (fit_fill, whole: 1,244), in a third of the time.
+
+
+def _tri_loops(T: np.ndarray) -> Optional[List[List[int]]]:
+    """the border of the triangles T as loops of vertices, in their own turn; None if it pinches or a side has two"""
+    he = set()
+    for a, b, c in T.tolist():
+        for e in ((a, b), (b, c), (c, a)):
+            if e in he:
+                return None
+            he.add(e)
+    nxt: Dict[int, int] = {}
+    for x, y in sorted(he):
+        if (y, x) not in he:
+            if x in nxt:
+                return None
+            nxt[x] = y
+    out = []
+    while nxt:
+        s = next(iter(nxt))
+        L, v = [s], nxt.pop(s)
+        while v != s:
+            if v not in nxt:
+                return None
+            L.append(v)
+            v = nxt.pop(v)
+        out.append(L)
+    return out
+
+
+def _turned_share(T: np.ndarray, UV: np.ndarray, big: np.ndarray) -> float:
+    """the part of the layout UV that lies the other way up (triangles that aren't slivers: big)"""
+    A, B, C = UV[T[big, 0]], UV[T[big, 1]], UV[T[big, 2]]
+    s = (B[:, 0] - A[:, 0]) * (C[:, 1] - A[:, 1]) - (B[:, 1] - A[:, 1]) * (C[:, 0] - A[:, 0])
+    return float(min(-s[s < 0].sum(), s[s > 0].sum()) / max(float(np.abs(s).sum()), 1e-300))
+
+
+def _rect_uv(P: np.ndarray, T: np.ndarray, loop: List[int], holes: List[List[int]]) -> Optional[np.ndarray]:
+    """
+    A disc laid on a rectangle: the four sharpest corners of its border (loop) on the corners, chord lengths along the
+    sides, the inside by mean value coordinates - it can't fold, whatever the shape. holes: other loops, each counted as
+    filled by a fan.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import spsolve
+
+    n0, L = len(P), np.array(loop)
+    m = len(L)
+    if m < 4:
+        return None
+    for H in holes:
+        c = len(P)
+        P = np.vstack([P, P[H].mean(axis=0)])
+        T = np.vstack([T, [(H[i], H[i - 1], c) for i in range(len(H))]])
+    n = len(P)
+    ang = np.zeros(n)
+    I, J, Wt = [], [], []
+    for k in range(3):
+        i, j, l = T[:, k], T[:, (k + 1) % 3], T[:, (k + 2) % 3]
+        a, b = P[j] - P[i], P[l] - P[i]
+        la, lb = np.maximum(np.linalg.norm(a, axis=1), 1e-300), np.maximum(np.linalg.norm(b, axis=1), 1e-300)
+        th = np.arccos(np.clip(np.einsum("ij,ij->i", a, b) / la / lb, -1.0, 1.0))
+        np.add.at(ang, i, th)
+        t2 = np.tan(0.5 * np.minimum(th, 3.1))
+        I += [i, i]
+        J += [j, l]
+        Wt += [t2 / la, t2 / lb]
+    I, J, Wt = np.concatenate(I), np.concatenate(J), np.concatenate(Wt)
+    d = np.linalg.norm(P[np.roll(L, -1)] - P[L], axis=1)
+    per = float(d.sum())
+    s = np.r_[0.0, np.cumsum(d)][:-1]
+    cs: List[int] = []
+    for k in np.argsort(ang[L], kind="stable").tolist():  # (none within a fiftieth of the way round of another)
+        if all(min(abs(s[k] - s[c]), per - abs(s[k] - s[c])) > 0.02 * per for c in cs):
+            cs.append(k)
+            if len(cs) == 4:
+                break
+    if len(cs) < 4:
+        return None
+    cs.sort()
+    D = [float((s[cs[(i + 1) % 4]] - s[cs[i]]) % per) for i in range(4)]
+    lu, lv = 0.5 * (D[0] + D[2]), 0.5 * (D[1] + D[3])
+    Q = np.array([[0.0, 0.0], [lu, 0.0], [lu, lv], [0.0, lv]])
+    UV, on = np.zeros((n, 2)), np.zeros(n, bool)
+    on[L] = True
+    for i in range(4):
+        k = cs[i]
+        while k != cs[(i + 1) % 4]:
+            f = float((s[k] - s[cs[i]]) % per) / D[i]
+            UV[L[k]] = (1.0 - f) * Q[i] + f * Q[(i + 1) % 4]
+            k = (k + 1) % m
+    ins = np.flatnonzero(~on)
+    if len(ins):
+        at = np.full(n, -1)
+        at[ins] = np.arange(len(ins))
+        k = at[I] >= 0
+        I, J, Wt = I[k], J[k], Wt[k]
+        q = at[J] >= 0
+        b = np.zeros((len(ins), 2))
+        np.add.at(b, at[I[~q]], Wt[~q, None] * UV[J[~q]])
+        r = np.arange(len(ins))
+        M = coo_matrix((np.r_[-Wt[q], np.bincount(at[I], Wt, minlength=len(ins))], (np.r_[at[I[q]], r], np.r_[at[J[q]], r])), shape=(len(ins),) * 2).tocsc()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            UV[ins] = np.asarray(spsolve(M, b)).reshape(-1, 2)
+    return UV[:n0] if np.all(np.isfinite(UV)) else None
+
+
+def _screw_uv(P: np.ndarray, T: np.ndarray, FN: np.ndarray, A: np.ndarray) -> Optional[np.ndarray]:
+    """
+    A face swept by a screw - a thread's flank, turn after turn, that every flat layout lays over itself - by the angle
+    about its axis, followed from vertex to vertex, and the way along its profile; None for any other. (Its facets'
+    normals are a chord's step off: a residual of 0.01-0.02 on test14's and test20's threads, the next motion's 3 to 30
+    times that.)
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import breadth_first_order
+
+    f = _screw_fit(P[T].mean(axis=1), FN, np.maximum(A, 1e-12))
+    if f is None:
+        return None
+    a, c, h, r1, r2 = f
+    D = P - c
+    t = D @ a
+    e1, e2 = ortho_frame(a)
+    x, y = D @ e1, D @ e2
+    rho = np.hypot(x, y)
+    if r1 > 3e-2 or r2 < 2.0 * r1 or 2.0 * math.pi * abs(h) < 1e-2 * rho.mean() or rho.min() < 1e-3 * rho.max():
+        return None
+    n = len(P)
+    E = np.r_[T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]]
+    order, prev = breadth_first_order(coo_matrix((np.ones(len(E)), (E[:, 0], E[:, 1])), shape=(n, n)).tocsr(), int(E[0, 0]), directed=False)
+    if len(order) < n:
+        return None
+    raw = np.arctan2(y, x)
+    th = raw.copy()
+    for v in order[1:].tolist():
+        q = prev[v]
+        th[v] = th[q] + (raw[v] - raw[q] + math.pi) % (2.0 * math.pi) - math.pi
+    if float(np.ptp(th)) < math.pi:
+        return None
+    K = np.c_[rho, t - h * th]
+    K = K - K.mean(axis=0)
+    return np.c_[th * math.hypot(float(rho.mean()), h), K @ np.linalg.svd(K, full_matrices=False)[2][0]]
+
+
+def _sheet_lsq(P, UV, Tm, Bm, nu: int, nv: int, tol: float, past: np.ndarray) -> Optional["SplineSurf"]:
+    """
+    The nu x nv spline by least squares on the vertices P (laid at UV) and, lightly - a twentieth of their weight in
+    all - on points of the facets (corners Tm, weights Bm), which say what it is like between the vertices and not
+    where: they are drawn onto the surface found and it is fitted again, four times (as _fill_chords). It goes on past
+    the border by a twentieth of the face and by `past`: an edge bulging off a face 0.01 mm wide was projected on the
+    rim of the surface, all of it on one point.
+    """
+    from scipy.sparse import csr_matrix, eye as speye, kron as spkron, diags
+    from scipy.sparse.linalg import splu
+
+    lo, hi = UV.min(axis=0), UV.max(axis=0)
+    mg = 0.05 * (hi - lo) + past
+    ku, kv = _bs_knots(lo[0] - mg[0], hi[0] + mg[0], nu), _bs_knots(lo[1] - mg[1], hi[1] + mg[1], nv)
+    G = np.vstack([UV, np.einsum("sk,skd->sd", Bm, UV[Tm])])
+    X = np.vstack([P, np.einsum("sk,skd->sd", Bm, P[Tm])])
+    n = len(P)
+    w = np.r_[np.ones(n), np.full(len(Tm), 0.05 * n / max(len(Tm), 1))]
+    iu, Bu, _ = _bs_local_d1(G[:, 0], ku, nu)
+    iv, Bv, _ = _bs_local_d1(G[:, 1], kv, nv)
+    d = _BS_DEG + 1
+    r_ = np.arange(d)
+    cols = ((iu[:, None, None] + r_[None, :, None]) * nv + (iv[:, None, None] + r_[None, None, :])).reshape(-1)
+    M = csr_matrix(((Bu[:, :, None] * Bv[:, None, :]).reshape(-1), (np.repeat(np.arange(len(G)), d * d), cols)), shape=(len(G), nu * nv))
+    Du, Dv = spkron(csr_matrix(_d2_matrix(nu)), speye(nv)), spkron(speye(nu), csr_matrix(_d2_matrix(nv)))
+    N = (M.T @ diags(w) @ M + 1e-6 * (Du.T @ Du + Dv.T @ Dv)).tocsc()
+    N = N + 1e-12 * max(float(N.diagonal().max()), 1e-300) * speye(nu * nv, format="csc")
+    lu = splu(N)
+    sol = None
+    for it in range(5):
+        sol = lu.solve(np.asarray(M.T @ (w[:, None] * X)))
+        if not np.all(np.isfinite(sol)):
+            return None
+        S = np.asarray(M @ sol)
+        off = float(np.linalg.norm(S[:n] - P, axis=1).max())
+        if off <= 0.5 * tol or off > 30.0 * tol:
+            break
+        X[n:] = S[n:]
+    return SplineSurf(sol.reshape(nu, nv, 3), ku, kv, local=True)
+
+
+SHEET_POLES = 5000  # a sheet's grid has so many poles at most
+
+
+def fit_sheet(P: np.ndarray, T: np.ndarray, tol: float, check: np.ndarray, check_tol: float, rim=None) -> Optional[Prim]:
+    """
+    One B-spline over the triangles T of the points P, every one of them the CAD's: the vertices within tol, the facets'
+    inner points (check) within check_tol, no more than 0.2% of the area facing off by 60 degrees or more. The sparsest
+    grid of the first layout that holds; None if none does. rim: points of its border's curves between the vertices
+    (_rim_points: the two ends, how far along, the point), held as these are.
+    """
+    n = len(P)
+    ea, eb, et, eX = rim[:4] if rim is not None else (np.zeros(0, int), np.zeros(0, int), np.zeros(0), np.zeros((0, 3)))
+    PX = np.vstack([P, eX])
+    c = np.cross(P[T[:, 1]] - P[T[:, 0]], P[T[:, 2]] - P[T[:, 0]])
+    A = 0.5 * np.linalg.norm(c, axis=1)
+    FN = c / np.maximum(2.0 * A, 1e-300)[:, None]
+    E = np.r_[T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]]
+    big = 2.0 * A > 0.02 * (np.linalg.norm(P[E[:, 0]] - P[E[:, 1]], axis=1).reshape(3, -1).max(axis=0)) ** 2  # (a sliver's normal is noise)
+    if not big.any():
+        big[:] = True
+    n0 = (FN * A[:, None]).sum(axis=0)
+    nn = float(np.linalg.norm(n0))
+    n0 = n0 / max(nn, 1e-300)
+    lay = [lambda: _screw_uv(P, T, FN, A)]
+    if nn > 1e-9 * float(A.sum()) and float((FN[big] @ n0).min()) > 0.1:
+        e1 = np.cross(n0, [1.0, 0.0, 0.0] if abs(n0[0]) < 0.9 else [0.0, 1.0, 0.0])
+        e1 /= np.linalg.norm(e1)
+        lay.append(lambda: np.c_[(P - P.mean(axis=0)) @ e1, (P - P.mean(axis=0)) @ np.cross(n0, e1)])
+    lay.append(lambda: lscm_uv(P, T))
+    loops = _tri_loops(T)
+    if loops:
+        per = [float(np.linalg.norm(P[np.roll(l, -1)] - P[l], axis=1).sum()) for l in loops]
+        j = int(np.argmax(per))
+        if all(x < 0.6 * per[j] for i, x in enumerate(per) if i != j):  # (a ring's two rims are as long: it goes round)
+            lay.append(lambda: _rect_uv(P, T, loops[j], [l for i, l in enumerate(loops) if i != j]))
+    Q = P[T].mean(axis=1)
+    for fn in lay:
+        UV = fn()
+        if UV is None or float(np.ptp(UV, axis=0).min()) <= 1e-9 or _turned_share(T, UV, big) > 0.02:
+            continue
+        UV = np.vstack([UV, (1.0 - et)[:, None] * UV[ea] + et[:, None] * UV[eb]])
+        for k in (8.0, 5.0, 3.0, 2.0, 1.4, 1.0, 0.7, 0.5, 0.35, 0.25, 0.18):  # facets to a knot span
+            dE = UV[E[:, 0]] - UV[E[:, 1]]
+            Le = np.linalg.norm(dE, axis=1)
+            el = float(np.median(Le))
+            eu, ev = np.ptp(UV, axis=0)
+            elu, elv = np.median(np.abs(dE), axis=0)
+            thin = max(elu, elv) > 3.0 * max(min(elu, elv), 1e-12)
+            elu, elv = (max(elu, 0.02 * el), max(elv, 0.02 * el)) if thin else (el, el)
+            nu, nv = max(4, int(round(eu / (k * elu))) + _BS_DEG), max(4, int(round(ev / (k * elv))) + _BS_DEG)
+            if nu * nv > SHEET_POLES:
+                break
+            # the facets' points: two to a knot span
+            step = 0.5 * min(elu, elv) * max(k, 1.0) if thin else 0.5 * min(eu / max(nu - _BS_DEG, 1), ev / max(nv - _BS_DEG, 1))
+            m = np.clip(np.ceil(Le.reshape(3, -1).max(axis=0) / max(step, 1e-12)), 2, 14).astype(int)
+            Tm, Bm = [], []
+            for q in np.unique(m):
+                ij = np.array([(a, b) for a in range(q + 1) for b in range(q + 1 - a)], float)
+                B = np.c_[ij, q - ij.sum(axis=1)] / q
+                B = B[B.max(axis=1) < 1.0 - 1e-12]
+                t = T[m == q]
+                Tm.append(np.repeat(t, len(B), axis=0))
+                Bm.append(np.tile(B, (len(t), 1)))
+            Tm, Bm = np.vstack(Tm), np.vstack(Bm)
+            if nu * nv > len(P) + len(Tm):
+                break
+            S = None
+            for turn in range(3):
+                try:
+                    S = _sheet_lsq(PX, UV, Tm, Bm, nu, nv, tol, 0.5 * np.array([elu, elv]))
+                    if S is None:
+                        break
+                    u, v = S.uv(PX)
+                    off = float(np.linalg.norm(S.point(u, v) - PX, axis=1).max())
+                except Exception:
+                    S = None
+                    break
+                if off <= tol or off > 40.0 * tol or turn == 2:
+                    break
+                U2 = np.c_[u, v]  # (where the surface has the points, if that turns nothing over)
+                if _turned_share(T, U2, big) > 2e-3:
+                    break
+                UV = U2
+            if S is None or not off <= tol:
+                continue
+            S.keep_near(np.vstack([UV, np.einsum("sk,skd->sd", Bm, UV[Tm])]))
+            side = np.einsum("ij,ij->i", S.normal_at(Q), FN)
+            if float((side * A).sum()) < 0.0:
+                S = SplineSurf(np.transpose(S.poles, (1, 0, 2)).copy(), S.kv, S.ku, local=True)
+                S.keep_near(np.vstack([UV, np.einsum("sk,skd->sd", Bm, UV[Tm])])[:, ::-1])
+                side = -side
+            if float(A[big & (side < 0.5)].sum()) > 2e-3 * float(A.sum()) or (len(check) and float(np.abs(S.dist(check)).max()) > check_tol):
+                continue
+            pr = Prim(FREE, P.mean(axis=0), n0, 0.0, 0.0, 0.0, float(np.sqrt(np.mean(S.dist(P) ** 2))))
+            pr.free = S
+            return pr
+    return None
+
+
+def _rim_points(P: np.ndarray, chains, tol: float):
+    """
+    ⚠️ A SHEET THROUGH ITS VERTICES SWINGS BETWEEN THEM, AND ITS EDGE WITH IT: the curve through a border's vertices stood
+    3e-3 to 4e-2 off the sheets on its two sides, past what a pcurve may (snap_arcs), and 67 borders of test19 stayed
+    polylines. Here the border's own curve is laid first - per chain of vertices with one neighbour (indices in P,
+    whether it closes, the neighbour's surface if it is a quadric): the circle snap_arcs would find, else the spline
+    through them, on the neighbour where that is exact - and three points of it a side are data for the sheet, the same
+    ones for the sheet across it. (ea, eb, t, X, chain): the side's ends, how far along, the point; None without any.
+    """
+    ea, eb, et, eX, ec = [], [], [], [], []
+    fr = np.array([0.25, 0.5, 0.75])
+    for ids, closed, nb in chains:
+        ids = np.asarray(ids)
+        Q = P[ids]
+        if len(Q) < 3:
+            continue
+        seg = np.linalg.norm(np.diff(Q, axis=0), axis=1)
+        L = float(np.linalg.norm(Q[-1] - Q[0]))
+        if float(seg.min()) <= 1e-9 or not closed and L <= 1e-9:
+            continue
+        d = (Q[-1] - Q[0]) / max(L, 1e-300)
+        bow = math.inf if closed else float(np.linalg.norm((Q - Q[0]) - np.outer((Q - Q[0]) @ d, d), axis=1).max())
+        if bow <= 0.1 * tol:
+            continue
+        cv, Qk = None, Q[:-1] if closed else Q
+        circ = _plane_circle(Qk, nb) if nb is not None and nb.kind == PLANE and len(Qk) >= 3 else None
+        if circ is None and len(Qk) >= 3:
+            f = _arc_fit_circle(Qk)
+            circ = CCircle(f[0], f[2], f[3], f[4], float(f[1])) if f is not None else None
+        if circ is not None and circ.r < 1e4 and float(np.abs(circ.dist(Qk)).max()) <= tol and float(np.abs(circ.dist(Qk)).max()) < 0.2 * bow \
+                and arc_deviation(circ, Q) <= max(tol, 0.12 * float(seg.max())):
+            cv = circ
+        mids = (Q[:-1, None, :] * (1.0 - fr)[None, :, None] + Q[1:, None, :] * fr[None, :, None]).reshape(-1, 3)
+        if cv is None and len(Q) >= 4:
+            cv = _chain_spline(Q)
+        if cv is None:
+            continue
+        try:
+            X = np.asarray(cv.point(cv.param(mids)), float).reshape(-1, 3)
+        except Exception:
+            continue
+        if nb is not None and nb.kind != FREE:
+            X = X - nb.dist(X)[:, None] * nb.normal_at(X)
+        off = np.linalg.norm(X - mids, axis=1)
+        if not np.all(np.isfinite(X)) or float((off - 0.25 * np.repeat(seg, len(fr))).max()) > 0.0:
+            continue
+        ea.append(np.repeat(ids[:-1], len(fr)))
+        eb.append(np.repeat(ids[1:], len(fr)))
+        et.append(np.tile(fr, len(seg)))
+        eX.append(X)
+        ec.append(np.full(len(X), len(ec)))
+    return (np.concatenate(ea), np.concatenate(eb), np.concatenate(et), np.vstack(eX), np.concatenate(ec)) if ea else None
+
+
+def _worker_sheet(task):
+    """
+    fit_sheet for a known face: held at its border's curves too, else at its vertices alone; then with three times the
+    tolerances. Where the whole border doesn't hold (a chain laid wrong: three vertices at a corner make a circle), the
+    chains the vertices' sheet stands farthest from are let go, one, two, four of them.
+    ⚠️ AND A LONG SIDE WITH NO VERTEX ON IT STAYS A LINE: nine facets of test14, 25 mm long, took a sheet that bulged 0.1
+    mm past them between their ends, and its edges that tolerance. The sides it leaves by more than ten tolerances are
+    data too. Those inside the face as well: a fillet of test15, 22 mm long and 0.04 mm a strip, in one face with the
+    blend at its end, took a sheet 0.14 mm off its strips a millimetre from it, between the points looked at. A sheet
+    still that far off is no sheet.
+    """
+    P, T, tol, check, check_tol, rim, E = task
+    L_ = np.linalg.norm(P[np.roll(T, -1, axis=1)] - P[T], axis=2)
+    far_ = np.sort(np.stack([T, np.roll(T, -1, axis=1)], axis=2), axis=2)[L_ > 8.0 * np.maximum(L_.min(axis=1), 1e-12)[:, None]]
+    E = np.unique(np.vstack([np.sort(np.asarray(E, int).reshape(-1, 2), axis=1), far_]), axis=0)
+    long_ = np.linalg.norm(P[E[:, 0]] - P[E[:, 1]], axis=1)
+    many = np.clip(np.ceil(long_ / max(4.0 * float(np.median(L_.min(axis=1))), 1e-9)), 4, 48).astype(int)
+
+    def fit(w, r):
+        try:
+            return fit_sheet(P, T, w * tol, check, w * check_tol, r)
+        except Exception:
+            return None
+
+    def held(w, r, pr):
+        if not len(E):
+            return pr
+        k = np.repeat(np.arange(len(E)), many - 1)
+        t = np.concatenate([np.arange(1, q) / q for q in many.tolist()])
+        a, b = E[k].T
+        X = (1.0 - t)[:, None] * P[a] + t[:, None] * P[b]
+
+        def off(pr):
+            d = np.zeros(len(E))
+            np.maximum.at(d, k, np.abs(pr.dist(X)))
+            return d
+
+        d = off(pr)
+        m = d[k] > 10.0 * tol
+        if not m.any():
+            return pr
+        x = (a[m], b[m], t[m], X[m], np.zeros(int(m.sum()), int))
+        q = fit(w, x if r is None else tuple(np.concatenate([u, v]) for u, v in zip(r, x)))
+        lim = max(10.0 * tol, 3.0 * w * check_tol)
+        return q if q is not None and float(off(q).max()) <= lim else pr if float(d.max()) <= lim else None
+
+    for w in (1.0, 3.0):
+        pr = fit(w, rim) if rim is not None else None
+        if pr is not None:
+            return held(w, rim, pr)
+        pr = fit(w, None)
+        if pr is not None:
+            if rim is not None:
+                far = np.zeros(int(rim[4].max()) + 1)
+                np.maximum.at(far, rim[4], np.abs(pr.dist(rim[3])))
+                worst = np.argsort(-far, kind="stable")
+                for k in (1, 2, 4):
+                    m = ~np.isin(rim[4], worst[:k])
+                    r = tuple(x[m] for x in rim)
+                    q = fit(w, r) if m.any() else None
+                    if q is not None:
+                        return held(w, r, q)
+            return held(w, None, pr)
+    return None
 
 
 class RollingBall:
@@ -7956,6 +9042,43 @@ def _meet_spline(pa: "Prim", pb: "Prim", P0: np.ndarray, P1: np.ndarray, tol: fl
     return _chain_spline(Q)
 
 
+def _meet_points(pa: "Prim", pb: "Prim", P: np.ndarray, tol: float, ext: float = 0.3) -> Optional[np.ndarray]:
+    """
+    The meet of two surfaces along a chain whose vertices lie near both:
+    the vertices, the midpoints between them and a point `ext` of a segment
+    past each end (so the curve reaches past the end vertices, which stand
+    off it sideways), each walked onto both surfaces at once as in
+    _meet_spline. None where a point doesn't converge (tangent surfaces) or
+    the walk turns back along the chain.
+    """
+    P = np.asarray(P, float)
+    Q = np.empty((2 * len(P) - 1, 3))
+    Q[0::2] = P
+    Q[1::2] = 0.5 * (P[:-1] + P[1:])
+    if ext > 0.0:
+        Q = np.vstack([P[0] + ext * (P[0] - P[1]), Q, P[-1] + ext * (P[-1] - P[-2])])
+    Q0 = Q.copy()
+    for _ in range(40):
+        f = np.stack([pa.dist(Q), pb.dist(Q)], axis=1)
+        if float(np.abs(f).max()) < 1e-10:
+            break
+        Na, Nb = pa.normal_at(Q), pb.normal_at(Q)
+        g11 = np.einsum("ij,ij->i", Na, Na)
+        g12 = np.einsum("ij,ij->i", Na, Nb)
+        g22 = np.einsum("ij,ij->i", Nb, Nb)
+        det = g11 * g22 - g12 * g12
+        if float(det.min()) < 1e-6:
+            return None  # tangent: no well-posed meet
+        la = (g22 * f[:, 0] - g12 * f[:, 1]) / det
+        lb = (g11 * f[:, 1] - g12 * f[:, 0]) / det
+        Q = Q - la[:, None] * Na - lb[:, None] * Nb
+    if not np.all(np.isfinite(Q)) or float(np.abs(np.stack([pa.dist(Q), pb.dist(Q)])).max()) > 0.1 * tol:
+        return None
+    if float(np.einsum("ij,ij->i", np.diff(Q, axis=0), np.diff(Q0, axis=0)).min()) <= 0.0:
+        return None  # walked back along it: not one branch along the chain
+    return Q
+
+
 def _sphere_torus_meridian(sp: "Prim", tr: "Prim", tol: float) -> List["_Curve"]:
     """
     ⚠️ THE CORNER SPHERE CLOSING A TOROIDAL FILLET. The torus is the envelope
@@ -8300,6 +9423,26 @@ def fit_curve(P: np.ndarray, tol: float, arc_tol: Optional[float] = None) -> Opt
     if float(np.abs(circ.dist(P)).max()) <= tol and arc_deviation(circ, P) <= arc_tol:
         return circ
     return None
+
+
+def _curve_tol(P: np.ndarray, tol: float) -> float:
+    """
+    How far a chain's vertices can be from the line or circle put for it: tol,
+    or up to twice that when it is under a fifth of the chain's own sag.
+    ⚠️ A CIRCLE THE VERTICES AREN'T ON IS NOT THE CAD'S. The mesh has them on
+    the true curve to float32: with twice as much everywhere, a hundred spline
+    outlines of test2, test8 and test9 became arcs of odd radii 2-6 microns
+    off (one "circle" on a wall of r 404), and five edges of test10. But where
+    the chords are long (test12_foro: 2 mm of r 23.5, sag 0.023) an arc 0.0027
+    off stands far closer than the polyline left in its place.
+    """
+    if len(P) < 4:
+        return tol
+    D = np.diff(P, axis=0)
+    L = np.maximum(np.linalg.norm(D, axis=1), 1e-300)
+    turn = np.arccos(np.clip(np.einsum("ij,ij->i", D[:-1], D[1:]) / (L[:-1] * L[1:]), -1.0, 1.0))
+    sag = float(np.median(0.5 * (L[:-1] + L[1:]) * turn)) / 8.0
+    return max(tol, min(2.0 * tol, 0.2 * sag))
 
 
 def arc_deviation(cv: _Curve, P: np.ndarray, dens: int = 6) -> float:
@@ -9457,6 +10600,27 @@ def angular_pieces(R: Region, topo: Topo, min_faces: int, n: int = 2) -> List[Re
     a0 = float(s[(int(np.argmax(g)) + 1) % len(s)])
     rel = np.mod(a - a0, 2.0 * math.pi)
     span = float(rel.max()) + 1e-9
+    # ⚠️ A HELICAL STRIP GOES ROUND MORE THAN ONCE. test17's r 12.6 land
+    # between the turns of a thread is one loop with no turns, some three
+    # turns long: in two sectors of absolute angle it fell apart into 8
+    # pieces of ~187 degrees, one per half turn. The angle unwrapped along
+    # the strip itself, facet to facet, gives its length in turns; past one
+    # and a half it is cut along that, in pieces of at most 0.8 of a turn.
+    pos = {f: q for q, f in enumerate(R.faces)}
+    un = np.full(len(a), np.nan)
+    un[0] = a[0]
+    stack = [0]
+    while stack:
+        q = stack.pop()
+        for j in topo.adj[R.faces[q]]:
+            r = pos.get(j)
+            if r is not None and np.isnan(un[r]):
+                un[r] = un[q] + ((a[r] - a[q] + math.pi) % (2.0 * math.pi) - math.pi)
+                stack.append(r)
+    if np.all(np.isfinite(un)) and float(un.max() - un.min()) > 1.5 * 2.0 * math.pi:
+        rel = un - float(un.min())
+        span = float(rel.max()) + 1e-9
+        n = max(n, int(math.ceil(span / (0.8 * 2.0 * math.pi))))
     out = []
     for j in range(n):
         sel = {R.faces[q] for q in np.nonzero((rel >= j * span / n) & (rel < (j + 1) * span / n))[0]}
@@ -11455,6 +12619,12 @@ class Segmenter:
         regions = self._rim_bands(regions)
         regions = self._close_free(regions)
         regions = self._adopt_crumbs(regions)
+        n_before = sum(len(R.faces) <= CRUMB_TRIS for R in regions)
+        regions = self._settle_notches(regions)
+        # (and once more for the regions the notches left a crumb: test17's
+        # rim strip, 12 facets on the torus once two went over to it)
+        if sum(len(R.faces) <= CRUMB_TRIS for R in regions) != n_before:
+            regions = self._adopt_crumbs(regions)
         regions.sort(key=lambda R: -sum(topo.areas[i] for i in R.faces))
         Log.info(f"Seeds tried {tried:,} · curved regions found {len(regions)} · facets involved {sum(len(R.faces) for R in regions):,} / {nF:,}")
         return regions
@@ -11469,14 +12639,35 @@ class Segmenter:
         B-spline, every vertex on the neighbour's surface within 1e-3. A
         group of CRUMB_TRIS facets at most goes to the analytic neighbour
         whose surface holds every vertex within face_tol, with its boundary
-        still walkable. ⚠️ NOT TO A FREE-FORM ONE: one facet more on a
-        test12_foro B-spline made the next patch fail (230 -> 241 faces);
-        analytic hosts only, 224. ⚠️ NOR A GROUP WITH NO VERTEX INSIDE: on a coarse mesh a
+        still walkable. ⚠️ A FREE-FORM HOST ONLY WHERE NO OTHER FREE PATCH
+        TOUCHES THE GROUP: one facet more on a test12_foro B-spline, taken
+        from between two patches, made the next one fail (230 -> 241
+        faces). With the group wedged between a free patch and analytic
+        faces only, the patch's own surface decides: test17's r 2.497
+        island in a socket's B-spline, and the two triangles and the r 1.75
+        torus sliver at a rod's elbow, all had no other host.
+        ⚠️ AND A COARSE WALL'S CHORDS ARE ITS OWN. Beside the elbows of
+        test17's arches two triangles of the 47-gon wall (r 21.5) stayed
+        loose: two corners on the circle, the third 0.042 inside, as deep
+        as the wall's own facets go (0.047) - far past face_tol, and two
+        mesh triangles in the output. On a wall (_close_walls' kind: a
+        cylinder of 50 facets or more) a facet with two corners on the
+        surface, none outside it nor deeper than the wall's own, and its
+        normal within 20 degrees of the wall's, is the wall's.
+        ⚠️ NOR A GROUP WITH NO VERTEX INSIDE: on a coarse mesh a
         true small face has all its vertices on its border, so on its
         neighbour's surface too (contours' p06 crossed holes) - its middles
         must stand off no further than the host's own facets' do.
+        ⚠️ AN ISLAND CAN BE LARGER THAN A CRUMB. On test18 an r 3.2 cylinder
+        of 17 facets stood in the middle of a 1,226-facet B-spline that held
+        it to 6e-5, on test17 a 13-facet patch lay on an exact torus to
+        1.5e-6. A region of up to 40 facets (the small pieces of _run) that
+        is not exact itself goes too, held to tol_fit flat, not to the
+        wider face_tol, by a surface its own facets are chords of
+        (_settle_notches).
         """
         topo = self.topo
+        cap = self._chords_cap(regions)
         owner = {i: k for k, R in enumerate(regions) for i in R.faces}
         fset = [set(R.faces) for R in regions]
         eng_like = types.SimpleNamespace(topo=topo)
@@ -11487,6 +12678,26 @@ class Segmenter:
                 C = np.array([topo.cents[i] for i in fset[b]])
                 sag[b] = float(np.abs(regions[b].prim.dist(C)).max())
             return sag[b]
+        walk_memo = {}
+        def walk0(b):
+            if b not in walk_memo:
+                walk_memo[b] = Engine.region_loops(eng_like, sorted(fset[b]))[0] is not None
+            return walk_memo[b]
+        deep = {}
+        def wall_chords(b, G):
+            pb = regions[b].prim
+            if pb.kind != AXIAL or abs(pb.slope) >= 1e-9 or len(fset[b]) < 50:
+                return False
+            if b not in deep:
+                deep[b] = max([-float(pb.dist(topo.verts[j]).min()) for j in fset[b] if len(topo.verts[j]) >= 3] + [0.0])
+            cos20 = math.cos(math.radians(20.0))
+            for i in G:
+                d = pb.dist(topo.verts[i])
+                if float(d.max()) > self.tol_fit or float(d.min()) < -(deep[b] + self.tol_fit) or int((np.abs(d) <= self.tol_fit).sum()) < 2:
+                    return False
+                if abs(float(pb.normal_at(topo.cents[i][None, :])[0] @ topo.norms[i])) < cos20:
+                    return False
+            return True
         groups = []
         loose = {i for i in range(topo.nF) if i not in owner and len(topo.verts[i]) >= 3}
         seen = set()
@@ -11504,7 +12715,8 @@ class Segmenter:
                         todo.append(j)
             if len(G) <= CRUMB_TRIS:
                 groups.append((None, G))
-        groups += [(k, sorted(fset[k])) for k, R in enumerate(regions) if len(fset[k]) <= CRUMB_TRIS and not is_ball(R.prim)]
+        groups += [(k, sorted(fset[k])) for k, R in enumerate(regions) if not is_ball(R.prim) and (
+            len(fset[k]) <= CRUMB_TRIS or (len(fset[k]) <= 40 and (R.prim.kind == FREE or R.rms > _exact_lim(R, self.tol_fit))))]
         groups.sort(key=lambda g: sum(topo.areas[i] for i in g[1]))
         alive = [True] * len(regions)
         changed = set()
@@ -11520,17 +12732,22 @@ class Segmenter:
                         cnt[b] += 1
             for b in sorted(cnt, key=lambda b: (-cnt[b], -len(fset[b]))):
                 pb = regions[b].prim
-                if pb is None or pb.kind == FREE or len(fset[b]) < 3 * len(G):
+                if pb is None or len(fset[b]) < 3 * len(G) or (len(G) > CRUMB_TRIS and regions[b].sag > cap):
+                    continue
+                if pb.kind == FREE and any(c != b and regions[c].prim is not None and regions[c].prim.kind == FREE for c in cnt):
                     continue
                 try:
-                    if any(float(np.abs(pb.dist(topo.verts[i])).max()) > self.face_tol(pb, i) for i in G):
-                        continue
-                    if float(np.abs(pb.dist(np.array([topo.cents[i] for i in G]))).max()) > 1.5 * host_sag(b) + self.tol_fit:
-                        continue
+                    if not wall_chords(b, G):
+                        if any(float(np.abs(pb.dist(topo.verts[i])).max()) > (self.face_tol(pb, i) if len(G) <= CRUMB_TRIS else self.tol_fit) for i in G):
+                            continue
+                        if float(np.abs(pb.dist(np.array([topo.cents[i] for i in G]))).max()) > 1.5 * host_sag(b) + self.tol_fit:
+                            continue
                 except Exception:
                     continue
                 U = fset[b] | set(G)
-                if Engine.region_loops(eng_like, sorted(U))[0] is None:
+                # (walkable after if it was before: test17's wall, windows
+                # and all, was not, and kept its loose chords off)
+                if Engine.region_loops(eng_like, sorted(U))[0] is None and walk0(b):
                     continue
                 fset[b] = U
                 sag.pop(b, None)
@@ -11557,6 +12774,256 @@ class Segmenter:
                 out.append(R0)
         return out
 
+    def _chords_cap(self, regions) -> float:
+        """How far below its surface a region's facets may sag and still be its chords (inf with nothing to measure it on)."""
+        ms = MESH_SAG if MESH_SAG is not None else _measure_mesh_sag(regions, self.tol_fit)
+        return math.inf if ms is None else 2.0 * ms + 2.0 * self.tol_fit
+
+    def _settle_notches(self, regions, rounds: int = 3):
+        """
+        ⚠️ A FACET WEDGED INTO ITS NEIGHBOUR IS A NOTCH IN BOTH FACES. Where a
+        rod meets its elbow on test17 one facet of the elbow stood between
+        two of the rod's, or one of the rod's between two of the elbow's:
+        the edge came back around it, a step in an otherwise straight
+        boundary. A facet with at least two neighbours in one other region,
+        and more there than in its own - or half its outline along it, more
+        than along its own (a quad of the coarse mesh, two long sides and
+        two short, is wedged by its long ones whatever the count says) -
+        goes to that region when its
+        surface holds it as _adopt_crumbs asks (vertices within face_tol,
+        middle no further off than the host's own facets' are) or, wedged
+        as it is, no point of it (corners, sides' middles, middle) stands
+        further off than the host's own facets' worst point: the face gets
+        no worse than it was. On test17 the elbow facet stuck into a rod's
+        r 1.5 cylinder had a corner 5.9e-3 off, past its face_tol (3.3e-3),
+        with the rod's own facets' middles up to 1.1e-2 off. Both regions
+        still walkable. It has at most one neighbour left in its
+        own region, so that one stays connected. Free-form hosts as in
+        _adopt_crumbs: not with another free patch on the facet.
+        ⚠️ AND A BUMP OF TWO TO FOUR FACETS IS A NOTCH TOO. Between test17's
+        arch legs and their elbows, two B-splines, the leg's border ran along
+        the mesh's ring and then dropped a row for three facets, none of
+        them wedged on its own: the edge came out with a rounded step. A
+        group of up to four connected facets along the border goes over
+        when the border between the two regions gets shorter by a tenth of
+        what the group shares with the other side (the step there: four
+        facets, 0.72 mm shared, 0.13 shorter), under the same surface
+        test.
+        ⚠️ AN EXACT REGION KEEPS ITS FACETS. On test15 the strips of the exact
+        r 5.35 cylinders went over one after the other to the tori and the
+        B-splines next to them, which held them within their own worst
+        point and a hundred times worse than the cylinder: three cylinders
+        gone, one of them the region the mesh's chord sag is measured on,
+        and with the cap down from 4.7e-3 to 3.8e-3 a 5,731-facet patch was
+        refused (154 -> 584 faces). A facet leaves an exact region only for
+        a surface that holds it as exactly.
+        ⚠️ AND A BUMP GOES WHERE IT IS HELD. Each group handed over makes the
+        next row a bump: 26 facets of a test15 r 2.14 cylinder went that way
+        to the r 2.14 one beside it, 7e-4 off their own and 9e-3 off the
+        other, and came out as 13 planes of mesh. So the other surface must
+        hold the group within twice what its own does, or the border it
+        shares get shorter by half. Not that second way for a free piece of
+        40 facets at most, which the passes to come take whole or not at
+        all: a 13-facet one at a test17 elbow got two facets and gave four,
+        and stayed three slivers where it used to end up in the elbow.
+        ⚠️ A SURFACE ITS OWN FACETS AREN'T CHORDS OF TAKES NO PART. test18's
+        r 16.28 sphere through the two rings of an r 16 cylinder's band stands
+        0.28 off its strips: with that for a worst point it took 32 facets
+        from around it, 2.6e-2 off, Engine.convert no longer found the
+        cylinder in it and 200 strips stayed mesh (343 -> 532 faces).
+        """
+        topo = self.topo
+        cap = self._chords_cap(regions)
+        # (a thread's flanks and turns keep their facets: their borders are
+        # the helix's, and on test17 moving them left seven planes of mesh)
+        owner = {i: k for k, R in enumerate(regions) for i in R.faces
+                 if R.prim is not None and R.sag <= cap and getattr(R.prim, "chord_ok", None) is None and getattr(R.prim, "helix", None) is None}
+        fset = [set(R.faces) for R in regions]
+        eng_like = types.SimpleNamespace(topo=topo)
+        sag = {}
+        def host_sag(b):
+            if b not in sag:
+                C = np.array([topo.cents[i] for i in fset[b]])
+                sag[b] = float(np.abs(regions[b].prim.dist(C)).max())
+            return sag[b]
+        def pts(i):
+            V = topo.verts[i]
+            return np.vstack((V, (V + np.roll(V, -1, axis=0)) * 0.5, topo.cents[i][None, :]))
+        walk_memo = {}
+        def walk0(b):
+            # (walkable after if it was before, as in _adopt_crumbs; the
+            # regions as they came in)
+            if b not in walk_memo:
+                walk_memo[b] = Engine.region_loops(eng_like, sorted(regions[b].faces))[0] is not None
+            return walk_memo[b]
+        worst = {}
+        def host_worst(b):
+            if b not in worst:
+                pb = regions[b].prim
+                worst[b] = max(float(np.abs(pb.dist(pts(j))).max()) for j in fset[b])
+            return worst[b]
+        exact_memo = {}
+        def keeps(a, b, G):
+            if a not in exact_memo:
+                Ra = regions[a]
+                lim = _exact_lim(Ra, self.tol_fit)
+                exact_memo[a] = lim if Ra.prim.kind != FREE and Ra.rms <= lim else None
+            lim = exact_memo[a]
+            return lim is not None and any(float(np.abs(regions[b].prim.dist(topo.verts[i])).max()) > lim for i in G)
+        changed = set()
+        n = 0
+        for _ in range(rounds):
+            moved = 0
+            for i in sorted(owner):
+                a = owner[i]
+                if len(fset[a]) <= CRUMB_TRIS or len(topo.verts[i]) < 3:
+                    continue
+                cnt = Counter(owner.get(j, -1) for j in topo.adj[i])
+                own_n = cnt.pop(a, 0)
+                Ls, per = defaultdict(float), 0.0
+                for k in topo.f_edges[i]:
+                    u, w = topo.e_verts[k]
+                    L = float(np.linalg.norm(topo.vpos[u] - topo.vpos[w]))
+                    per += L
+                    for j in topo.e_faces[k]:
+                        if j != i:
+                            Ls[owner.get(j, -1)] += L
+                La = Ls.get(a, 0.0)
+                for b, m in sorted(cnt.items(), key=lambda t: -t[1]):
+                    if b < 0 or not ((m >= 2 and m > own_n) or (Ls[b] >= 0.5 * per and Ls[b] > La)):
+                        continue
+                    pb = regions[b].prim
+                    if pb is None or getattr(pb, "ball", None) is not None:
+                        continue
+                    if pb.kind == FREE and any(c not in (a, b) and c >= 0 and regions[c].prim is not None and regions[c].prim.kind == FREE for c in cnt):
+                        continue
+                    try:
+                        held = (float(np.abs(pb.dist(topo.verts[i])).max()) <= self.face_tol(pb, i)
+                                and float(abs(pb.dist(topo.cents[i][None, :])[0])) <= 1.5 * host_sag(b) + self.tol_fit)
+                        if not held and float(np.abs(pb.dist(pts(i))).max()) > host_worst(b):
+                            continue
+                        if keeps(a, b, (i,)):
+                            continue
+                    except Exception:
+                        continue
+                    Ua, Ub = fset[a] - {i}, fset[b] | {i}
+                    if (Engine.region_loops(eng_like, sorted(Ub))[0] is None and walk0(b)) or (Engine.region_loops(eng_like, sorted(Ua))[0] is None and walk0(a)):
+                        continue
+                    fset[a], fset[b] = Ua, Ub
+                    owner[i] = b
+                    sag.pop(b, None)
+                    sag.pop(a, None)
+                    worst.pop(a, None)
+                    changed |= {a, b}
+                    moved += 1
+                    break
+            n += moved
+            if not moved:
+                break
+        elen = {}
+        def el(k):
+            if k not in elen:
+                u, w = topo.e_verts[k]
+                elen[k] = float(np.linalg.norm(topo.vpos[u] - topo.vpos[w]))
+            return elen[k]
+        def shares(G, a, b):
+            Lb = La = 0.0
+            for i in G:
+                for k in topo.f_edges[i]:
+                    for j in topo.e_faces[k]:
+                        if j == i or j in G:
+                            continue
+                        o = owner.get(j, -1)
+                        if o == b:
+                            Lb += el(k)
+                        elif o == a:
+                            La += el(k)
+            return Lb, La
+        n_g = 0
+        for _ in range(rounds):
+            moved = 0
+            pairs = defaultdict(set)
+            for i in sorted(owner):
+                a = owner[i]
+                for j in topo.adj[i]:
+                    b = owner.get(j, -1)
+                    if b >= 0 and b != a:
+                        pairs[(a, b)].add(i)
+            for (a, b), Sab in sorted(pairs.items()):
+                if len(fset[a]) <= CRUMB_TRIS or len(fset[b]) <= CRUMB_TRIS:
+                    continue
+                pb = regions[b].prim
+                if pb is None or getattr(pb, "ball", None) is not None or getattr(regions[a].prim, "ball", None) is not None:
+                    continue
+                band = set(Sab) | {j for i in Sab for j in topo.adj[i] if owner.get(j) == a and len(topo.verts[j]) >= 3}
+                tried = set()
+                for i0 in sorted(Sab):
+                    if owner.get(i0) != a:
+                        continue
+                    # (every connected group of up to 4 facets of the band holding i0)
+                    best, stack = None, [frozenset((i0,))]
+                    while stack:
+                        G = stack.pop()
+                        if G in tried:
+                            continue
+                        tried.add(G)
+                        if len(G) >= 2:
+                            Lb, La = shares(G, a, b)
+                            if Lb - La > 0.1 * Lb and (best is None or (Lb - La, -len(G)) > (best[0], -len(best[1]))):
+                                best = (Lb - La, set(G))
+                        if len(G) < 4:
+                            for i in G:
+                                for j in topo.adj[i]:
+                                    if j in band and j not in G and owner.get(j) == a:
+                                        stack.append(G | {j})
+                    if best is None:
+                        continue
+                    G = best[1]
+                    if any(owner.get(i) != a for i in G):
+                        continue
+                    try:
+                        V = np.vstack([topo.verts[i] for i in G])
+                        off_a, off_b = (float(np.abs(regions[k_].prim.dist(V)).max()) for k_ in (a, b))
+                    except Exception:
+                        continue
+                    if off_b > max(2.0 * off_a, 0.1 * self.tol_fit) and (
+                            best[0] < 0.5 * shares(G, a, b)[0] or any(regions[k_].prim.kind == FREE and len(regions[k_].faces) <= 40 for k_ in (a, b))):
+                        continue
+                    if pb.kind == FREE and any(regions[owner[q]].prim is not None and regions[owner[q]].prim.kind == FREE
+                                               for i in G for q in topo.adj[i] if owner.get(q, -1) not in (a, b, -1)):
+                        continue
+                    try:
+                        if any(float(np.abs(pb.dist(pts(i))).max()) > host_worst(b) for i in G) or keeps(a, b, G):
+                            continue
+                    except Exception:
+                        continue
+                    Ua, Ub = fset[a] - G, fset[b] | G
+                    if (Engine.region_loops(eng_like, sorted(Ub))[0] is None and walk0(b)) or (Engine.region_loops(eng_like, sorted(Ua))[0] is None and walk0(a)):
+                        continue
+                    fset[a], fset[b] = Ua, Ub
+                    for i in G:
+                        owner[i] = b
+                    for k_ in (a, b):
+                        sag.pop(k_, None)
+                        worst.pop(k_, None)
+                    changed |= {a, b}
+                    moved += len(G)
+            n_g += moved
+            if not moved:
+                break
+        n += n_g
+        if not n:
+            return regions
+        Log.debug(f"Notch facets handed to the region they stick into: {n} ({n_g} in small bumps)")
+        out = []
+        for k, R0 in enumerate(regions):
+            if k in changed:
+                R = describe_region(R0.prim, topo, sorted(fset[k]))
+                R.fallback = R0.fallback
+                out.append(R)
+            else:
+                out.append(R0)
+        return out
     def _face_scale(self, i) -> float:
         """Face extent: median distance BETWEEN ALL its vertices.
         ⚠️ NOT the side lengths: a large planar face with a finely
@@ -13890,7 +15357,7 @@ class Segmenter:
             Returns (F, gone, keep, number of facets taken in).
             """
             # (the CAD's stray is a fraction of the ball: never past 1% of it)
-            bound = min(max(20.0 * tol_fit, 2e-4 * self.diag), 0.01 * ball.rho)
+            bound = min(edge_ceiling(tol_fit, self.diag), 0.01 * ball.rho)
             added, took = set(), set()
             wallf = set(blocked)
             free_ = lambda q_: q_ is None or q_ in dissolved or q_ in gone
@@ -14598,7 +16065,7 @@ class Segmenter:
             # off the facets). ONLY THERE: two ceilings everywhere let test2's
             # two bands of fine strips (sag under one) grow into one of 17
             # the B-Rep refused - 83 -> 95 faces, 40 polylines more.
-            ceiling = max(20.0 * self.tol_fit, 2e-4 * self.diag)
+            ceiling = edge_ceiling(self.tol_fit, self.diag)
             if sag > ceiling:
                 ceiling *= SWEEP_CEILINGS
             pr = fit_extrusion(P, Nrep, d, self.tol_fit, check=sag_points(topo, fs, dense=True), check_tol=min(2.0 * sag + 2.0 * self.tol_fit, ceiling), max_radius=self.max_radius, spline=self.allow_free)
@@ -14686,7 +16153,7 @@ class Segmenter:
                         fit_band(set(c), d0, cut, depth + 1, out)
                 return
             pr, fs, P, d, sag, width = fit_once(g, d0, cut)
-            if pr is not None and pr.kind == FREE and sag > max(20.0 * self.tol_fit, 2e-4 * self.diag):
+            if pr is not None and pr.kind == FREE and sag > edge_ceiling(self.tol_fit, self.diag):
                 # ⚠️ A SPLINE THE SECOND CEILING LET THROUGH MAY BE TWO ARCS.
                 # test9's bottom wall: r 248.5 then r 381.8, three strips each,
                 # one B-spline over both. The curvature steps there, and kink()
@@ -16318,7 +17785,7 @@ def _seed_pool(threads: int, want: Optional[int] = None):
     try:
         from concurrent.futures import ProcessPoolExecutor
 
-        _POOL = ProcessPoolExecutor(max_workers=k)
+        _POOL = ProcessPoolExecutor(max_workers=k, initializer=_end_with_parent)
         _POOL_N = k
     except Exception as ex:
         Log.warn(f"no multiprocessing available ({type(ex).__name__}: {ex}): using a single core")
@@ -16328,6 +17795,21 @@ def _seed_pool(threads: int, want: Optional[int] = None):
 
 def _worker_boot():
     return os.getpid()
+
+
+def _end_with_parent() -> None:
+    """
+    A worker holds both ends of its own queue, so it never sees that a killed
+    parent is gone: 22 of them sat on 9.6 GB for two hours.
+    """
+    import threading
+    from multiprocessing import connection, parent_process
+
+    def wait():
+        connection.wait([parent_process().sentinel])
+        os._exit(1)
+
+    threading.Thread(target=wait, daemon=True).start()
 
 
 def warm_pool(threads: int, n_faces: int = 0) -> None:
@@ -17004,6 +18486,8 @@ def _make_pcurve_n(sp: SurfParam, curve, t0: float, t1: float, traverse_fwd: boo
     # of a jump that unwrapped the wire by a whole turn (test10: a 32-facet
     # tip converted or not depending on a micron of the apex)
     pk_ = getattr(sp, "prim", None)  # (snap_arcs' _ArcSurf has none)
+    if pk_ is not None and pk_.kind == FREE and isinstance(pk_.free, SplineSurf):
+        u, v = pk_.free.uv_along(P, u, v)
     if pk_ is not None and pk_.kind == AXIAL and abs(pk_.slope) >= 1e-12 and len(u) > 2:
         d_ = P - sp.C
         rho_ = np.linalg.norm(d_ - np.outer(d_ @ sp.Z, sp.Z), axis=1)
@@ -17323,7 +18807,7 @@ class Engine:
     def __init__(self, shape, tol_fit: float, diag: float, max_edge_tol: float, allow_polyline: bool = True, verbose: bool = False, chord_pairs: Optional[dict] = None):
         self.shape = shape
         self.tol_fit = tol_fit
-        self.tol_curve = 4.0 * tol_fit
+        self.tol_curve = 2.0 * tol_fit  # (what the arcs' phase asks too: ARC_TOL_FACTOR; see _curve_tol)
         self.diag = diag
         self.max_edge_tol = max_edge_tol
         self.allow_polyline = allow_polyline
@@ -17532,7 +19016,9 @@ class Engine:
             except Exception:
                 pass
             self._vtol_backup = {}
-            Log.debug(f"    !! exception during conversion: {type(ex).__name__}: {ex}")
+            import traceback
+
+            Log.debug(f"    !! exception during conversion: {type(ex).__name__}: {ex}" + traceback.format_exc()[-700:].replace("\n", " | "))
             return False, f"exception {type(ex).__name__}"
 
     def _chord_cap(self, R: Region) -> Optional[float]:
@@ -17672,6 +19158,19 @@ class Engine:
                     hit = k
                     break
             if hit is None:
+                # ⚠️ ...AND A KNOWN FACE'S BY THE FACE THEY ARE OF: a neighbour's rim made an arc took vertices from a
+                # merged facet of test12's planes, and it was no longer found by them
+                h = getattr(R, "forced", None)
+                if h is None or not h.known:
+                    return
+                lo, hi = h.tris.reshape(-1, 3).min(axis=0) - eps, h.tris.reshape(-1, 3).max(axis=0) + eps
+                near = [i for i in np.flatnonzero(np.all((C >= lo) & (C <= hi), axis=1)).tolist() if topo.planar[i]]
+                own = known_owner([topo.faces[i] for i in near], [topo.pverts[i] for i in near], [topo.norms[i] for i in near], [topo.areas[i] for i in near])
+                g = HINTS.index(h)
+                G = [i for i, k in zip(near, own.tolist()) if k == g]
+                if sum(topo.areas[i] for i in G) < 0.98 * float(h.areas.sum()):
+                    return
+                R.faces, R.fobjs = G, [topo.faces[i] for i in G]
                 return
             fo[j] = topo.faces[hit]
         R.fobjs = fo
@@ -17705,6 +19204,7 @@ class Engine:
 
     def convert(self, R: Region, strict_hole: bool = False) -> Tuple[bool, str]:
         self._refresh_fobjs(R)
+        self._known = getattr(R, "forced", None) is not None and R.forced.known
         cap, uneven = self.facet_cap(R)
         # (a hand fix: the user chose the surface, its facets all go in)
         if cap is not None and R.sag > cap and getattr(R, "forced", None) is None:
@@ -17896,7 +19396,8 @@ class Engine:
         # wire and a hole touching it - InvalidImbricationOfWires, the part
         # invalid. Off the axial surfaces a figure eight counts as touching.)
         def rings_touch(loops_):
-            if loops_ is None or (len(loops_) < 2 and prim.kind in (PLANE, AXIAL, FREE)):
+            eight_ok = prim.kind in (PLANE, AXIAL, FREE) and not getattr(R, "_no_eight", False)
+            if loops_ is None or (len(loops_) < 2 and eight_ok):
                 return False
             pinch_ = self._pinch_vertices(rf)
             if not pinch_:
@@ -17914,7 +19415,7 @@ class Engine:
                 for v in seq:
                     if v in pinch_:
                         seen_[v].add(n_)
-                if prim.kind not in (PLANE, AXIAL, FREE):
+                if not eight_ok:
                     cnt = Counter(v for v in seq if v in pinch_)
                     twice = twice or any(c > 1 for c in cnt.values())
             return twice or any(len(x) > 1 for x in seen_.values())
@@ -18040,6 +19541,7 @@ class Engine:
         n_analytic = n_poly = n_reused = 0
         vtol_backup: Dict[int, float] = {}
         self._vtol_backup = vtol_backup  # same dict: _safe() needs it
+        self._ring_vertex: Dict[int, tuple] = {}  # (see _ring_in_line)
 
         def vertex_obj(j):
             return td_Vertex(topo.vmap.FindKey(j + 1))
@@ -18132,7 +19634,8 @@ class Engine:
                     # (almost a semicircle) was being accepted, the pcurves
                     # crossed and the face came out "SelfIntersectingWire".
                     cands = surf_surf_curves(prim, nbp, self.tol_fit)
-                    cv = choose_curve(cands, P, self.tol_curve, scale=self.diag, arc_tol=max(self.tol_curve, 2.0 * R.sag))
+                    tc = _curve_tol(P[:-1] if ch.closed else P, self.tol_curve)
+                    cv = choose_curve(cands, P, tc, scale=self.diag, arc_tol=max(tc, 2.0 * R.sag))
                     # ⚠️ TANGENT SURFACES (fillet-plane, sphere-fillet): the
                     # exact intersection curve is poorly conditioned, a
                     # vertex 1e-6 from both surfaces can be 3e-3 from the
@@ -18145,7 +19648,9 @@ class Engine:
                     rim_ = getattr(prim, "rim", False)
                     if cv is None and fitted_curves and len(ch.verts) >= 4 and not rim_:
                         Pq = P[:-1] if ch.closed else P
-                        cv = fit_curve(Pq, self.tol_curve, arc_tol=max(self.tol_curve, 2.0 * R.sag))
+                        cv = fit_curve(Pq, tc, arc_tol=max(tc, 2.0 * R.sag))
+                        if cv is not None and self._known and not ch.closed:
+                            cv = _through_ends(cv, P, tc)
                     # ⚠️ CURVED neighbor already converted and no analytic
                     # curve: generic intersection of the two surfaces (B-spline)
                     # ⚠️ NOT FOR A ROUND REFITTED WITH ITS ROW. Tangent to the
@@ -18218,11 +19723,18 @@ class Engine:
                     cv = CCircle(cv.c, cv.n, cv.u, cv.v, 0.5 * float(cv.a + cv.b))
                 j1, j2 = ch.verts[0], ch.verts[-1]
                 V1, V2 = vertex_obj(j1), vertex_obj(j2)
-                for j in (j1, j2):
-                    bump_vertex(j, float(np.abs(cv.dist(topo.vpos[j][None, :]))[0]))
+                X1, X2 = topo.vpos[j1], topo.vpos[j2]
+                if ch.closed and R.closed_u and len(L.chains) == 1:
+                    X_ = self._ring_in_line(cv, j1, sp, loops, rf)
+                    if X_ is not None:
+                        X1 = X2 = X_
+                        V1 = V2 = self._ring_vertex[j1][0]
+                if j1 not in self._ring_vertex:
+                    for j in (j1, j2):
+                        bump_vertex(j, float(np.abs(cv.dist(topo.vpos[j][None, :]))[0]))
                 Pmid = topo.vpos[ch.verts[len(ch.verts) // 2]] if len(ch.verts) > 2 else None
                 Pnext = topo.vpos[ch.verts[1]] if len(ch.verts) > 1 else None
-                e, fwd_is_v1 = make_edge_on_curve(cv, V1, V2, topo.vpos[j1], topo.vpos[j2], Pmid, ch.closed, Pnext)
+                e, fwd_is_v1 = make_edge_on_curve(cv, V1, V2, X1, X2, Pmid, ch.closed, Pnext)
                 if e is None:
                     self._restore_vertices(vtol_backup)
                     return False, f"MakeEdge failed on {cv.label()}"
@@ -18257,7 +19769,7 @@ class Engine:
                     except Exception:
                         need = 0.0
                 own = set(ch.edges) | getattr(ch, "ring", set())
-                for j in {j1, j2}:
+                for j in {j1, j2} - set(self._ring_vertex):
                     for k in topo.v_edges.get(j, ()):
                         if k not in own:
                             need = max(need, tangent_gap(cv, topo.edges[k], topo.vpos[j]))
@@ -18452,6 +19964,21 @@ class Engine:
             if self.verbose:
                 self._dump_face(F)
             self._restore_all(vtol_backup)
+            # ⚠️ ...AND A FIGURE EIGHT THAT DOESN'T HOLD. On test19 a 740-facet
+            # B-spline patch whose rim met one vertex twice was invalid with
+            # every wire, edge and vertex of it valid, and its facets stayed
+            # planes (+120 faces). It is tried again as rings that touch are:
+            # without the facets at the shared vertex.
+            if prim.kind in (PLANE, AXIAL, FREE) and not getattr(R, "_no_eight", False) and self._pinch_vertices(rf):
+                was_ = (R.faces, R.fobjs)
+                R._no_eight = True
+                ok2, why2 = self._convert(R, strict_hole, analytic_planes, analytic_curved, fitted_curves)
+                R._no_eight = False
+                if self.verbose:
+                    Log.debug(f"    without the facets where its rim meets itself ({len(rf)} -> {len(R.faces)}): {'ok' if ok2 else why2}")
+                if ok2:
+                    return ok2, why2
+                R.faces, R.fobjs = was_
             return False, "invalid face: " + ", ".join(det)
         mt = max_tolerance(F)
         # the face can carry along the tolerance the edges already had:
@@ -18461,6 +19988,10 @@ class Engine:
                 Log.debug("    worst entity: " + worst_tolerance_entity(F))
             self._restore_all(vtol_backup)
             return False, f"tolerance {mt:.1e} on the new face beyond the ceiling {tol_cap:.1e}"
+        # (a noisy mesh's closed face can pass all this with its seam out of line, and be a hole in any viewer)
+        if MESH_ERR > 0.0 and R.closed_u and not _face_meshes(copy_shape(F), 2e-5 * self.diag, 0.1):
+            self._restore_all(vtol_backup)
+            return False, "the closed face doesn't mesh"
         a_mesh = float(sum(topo.areas[i] for i in rf))
         a_new = face_area(F)
         perim = sum(edge_length(topo.edges[k]) for L in loops for ch in L.chains for k in ch.edges)
@@ -18526,8 +20057,9 @@ class Engine:
         R.note = f"{n_analytic} analytic edges · {n_reused} reused · {n_poly} polygonal" + (f" · {R.left_out}" if R.left_out else "")
         return True, ""
 
-    def _seam_path_search(self, targets_a: set, targets_b: set, sp: SurfParam, r_eff: float):
+    def _seam_path_search(self, targets_a: set, targets_b: set, sp: SurfParam, r_eff: float, avoid: Optional[set] = None):
         """
+        (avoid: vertices the path may end on, not go through.)
         A path of edges INTERNAL to the region (both faces inside the
         region) from a vertex of the first ring to one of the second, as
         "vertical" as possible (cost = u deviation x radius). Returns
@@ -18563,6 +20095,8 @@ class Engine:
                     found = v
                     break
                 for w, k in adjv[v]:
+                    if avoid is not None and w in avoid and w not in targets_b:
+                        continue
                     uw = float(sp.uv(topo.vpos[w][None, :])[0][0])
                     du = abs(float(np.angle(np.exp(1j * (uw - uA)))))
                     nd = d + du * r_eff + 1e-6
@@ -18686,6 +20220,30 @@ class Engine:
         ch.verts = core + [core[0]]
         return True
 
+    def _seam_overhang(self, loops, sp: SurfParam, A: int, B: int) -> float:
+        """
+        How far (radians) the two rings, unrolled from A and from B, reach
+        past the one turn between the seam and itself.
+        ⚠️ A SEAM IN THE CLEAR CAN STILL SIT UNDER A TONGUE. test20's
+        countersink is a whole ring at the top and a lobe 3/4 of a turn wide
+        below, its upper rim slanting: from the vertex picked for its margin
+        the lobe went 0.62 radians back past the seam - a face 1.1 turns long
+        in u, valid, that BRepMesh gets wrong at 0.1 rad. From a vertex clear
+        of the lobe the same face is one turn exactly.
+        """
+        worst = 0.0
+        for L, S in ((loops[0], A), (loops[1], B)):
+            vs = [v for ch in L.chains for v in ch.verts[:-1]]
+            if S not in vs or len(vs) < 3:
+                continue
+            k = vs.index(S)
+            u, _ = sp.uv(self.topo.vpos[np.array(vs[k:] + vs[:k] + [S])])
+            run = np.concatenate([[0.0], np.cumsum(np.angle(np.exp(1j * np.diff(u))))])
+            if run[-1] < 0:
+                run = -run
+            worst = max(worst, float(-run.min()), float(run.max() - run[-1]))
+        return worst if worst > 0.02 else 0.0
+
     def _seam_clearance(self, loops, sp: SurfParam, A: int, B: int, r_eff: float) -> float:
         """
         ⚠️ THE SEAM MUST RUN INSIDE THE REGION, CLEAR OF ITS BOUNDARY. A
@@ -18698,14 +20256,15 @@ class Engine:
         wins, and the seam goes where the surface spans the whole band.
         """
         topo = self.topo
-        key = id(loops)
+        # (by the loops themselves, not their id: a later region's got the id of an earlier one's, and test2's countersink
+        # was now and then judged on another hole's rims - one face or two halves, from one run to the next)
         cache = getattr(self, "_clear_cache", None)
-        if cache is None or cache[0] != key:
+        if cache is None or cache[0] is not loops:
             allv = sorted({j for L in loops for ch in L.chains for j in ch.verts})
             U_, V_ = sp.uv(topo.vpos[allv])
             pos = {j: n for n, j in enumerate(allv)}
             segs = np.array([(pos[a], pos[b]) for L in loops for ch in L.chains for a, b in zip(ch.verts[:-1], ch.verts[1:])], dtype=int).reshape(-1, 2)
-            cache = (key, U_, V_, segs, np.array(allv))
+            cache = (loops, U_, V_, segs, np.array(allv))
             self._clear_cache = cache
         _, Ub, Vb, segs, allv = cache
         (ua,), (va,) = sp.uv(topo.vpos[A][None, :])
@@ -18783,10 +20342,49 @@ class Engine:
         crossing = False
         if pairs:
             cap = 10.0 * self.max_edge_tol
-            scored = [(min(self._seam_clearance(loops, sp, c1[a], c2[b], r_eff), cap), -D[a, b], a, b) for a, b in pairs]
-            cl, _, ia, ib = max(scored)
+            scored = []
+            for a, b in pairs:
+                cl = min(self._seam_clearance(loops, sp, c1[a], c2[b], r_eff), cap)
+                scored.append((cl >= 0, -self._seam_overhang(loops, sp, c1[a], c2[b]), cl, -D[a, b], a, b))
+            _, _, cl, _, ia, ib = max(scored)
             crossing = cl < 0  # every aligned seam cuts the boundary: a path of mesh edges instead
         A, B = c1[ia], c2[ib]
+        # ⚠️ THE SEAM OF A WHOLE FACE LANDS WHERE ITS RIMS' VERTICES FACE EACH OTHER. The chains' ends are where the
+        # neighbours change, and need not: test12's two o3.4 holes, their bottom rim cut at the four quarters by the
+        # neighbours and the top one at the two ends of the slope that cuts it, had none in line, and the path of mesh
+        # edges between two of those went down to the bottom rim and up again twice - a wire crossing itself, 51 flats
+        # for every hole since October. The vertices along the chains do face each other, one strip after the other
+        # (the CAD's own seam is on one of them): the chain is cut there.
+        if (Dm[ia, ib] > self.max_edge_tol or crossing) and getattr(self, "_known", False):
+            v1_, v2_ = (sorted({v for ch in L.chains for v in ch.verts}) for L in (L1, L2))
+            a1, a2 = sp.uv(topo.vpos[v1_])[0], sp.uv(topo.vpos[v2_])[0]
+            D_ = np.abs(np.angle(np.exp(1j * (a2[None, :] - a1[:, None])))) * r_eff
+            near = [(float(D_[a, b]), v1_[a], v2_[b]) for a in range(len(v1_)) for b in [int(np.argmin(D_[a]))] if D_[a, b] <= self.max_edge_tol]
+            near = [(self._seam_clearance(loops, sp, a, b, r_eff) >= 0, -self._seam_overhang(loops, sp, a, b), -d, a, b) for d, a, b in near]
+            # (or, no two of them in line, a side of the mesh from one rim to the other, its ends alone on them: test11's
+            # o5.4 bore, a ring with two tongues, the rim between them cut at other angles)
+            rims_ = {v for L in loops for ch in L.chains for v in ch.verts}
+            go = max(near)[2:] if near and max(near)[0] else None
+            path = None
+            if go is None:
+                path = self._seam_path_search(set(v1_), set(v2_), sp, r_eff, avoid=rims_)
+                go = (0.0, path[0], path[1]) if path is not None else None
+            if go is not None:
+                d_, A, B = go
+                for L, v in ((L1, A), (L2, B)):
+                    for ch in list(L.chains):
+                        if ch.closed:
+                            rotate(ch, v)
+                        elif v in ch.verts[1:-1]:
+                            j, at = ch.verts.index(v), L.chains.index(ch)
+                            two = [Chain(ch.edges[:j], ch.fwd[:j], ch.verts[: j + 1], ch.nb, closed=False), Chain(ch.edges[j:], ch.fwd[j:], ch.verts[j:], ch.nb, closed=False)]
+                            for q in two:
+                                q.ring = set(ch.edges)
+                            L.chains[at : at + 1] = two
+                self._seam_path = path
+                if self.verbose:
+                    Log.debug(f"    seam {A}->{B}: the rims cut where " + (f"their vertices face each other ({-d_:.1e} mm)" if path is None else f"{len(path[2])} sides of the mesh join them"))
+                return ""
         # ⚠️ HOLES WITH MULTIPLE ROWS OF FACETS: the two rings' vertices
         # aren't aligned (deviation up to 0.1 mm) and a straight seam
         # doesn't exist. Then the seam is a PATH of mesh edges internal to
@@ -18794,6 +20392,7 @@ class Engine:
         # the surface, with both pcurves computed the same way as any other
         # edge.
         self._seam_path = None
+        self._seam_ends = (A, B)
         if Dm[ia, ib] > self.max_edge_tol or crossing:
             path = self._seam_path_search(set(c1), set(c2), sp, r_eff)
             if path is None:
@@ -18852,6 +20451,47 @@ class Engine:
         th = np.arctan2(d @ ey, d @ ex)
         return float(np.sum(np.angle(np.exp(1j * np.diff(np.append(th, th[0])))))) / (2.0 * math.pi)
 
+    def _ring_in_line(self, cv, j: int, sp: SurfParam, loops, rf) -> Optional[np.ndarray]:
+        """
+        Where the vertex j of a rim that is one whole circle cv must be for the seam to run straight to the other rim's,
+        and a vertex made there (self._ring_vertex); None where j is in line already, or stays for somebody else.
+        ⚠️ A SEAM OFF ITS VERTEX IS NO SEAM ON A CONE. OpenCascade finds the next edge of a wire by where it starts in
+        (u, v), and on a cone, whose radius it doesn't know, it allows a hundredth of the vertex's tolerance: test20's
+        countersink, its two rims cut at other angles, 0.02 mm at the closest, stayed 58 flats. The circle's vertex is
+        nobody's but the seam's: it can be anywhere on it.
+        """
+        topo, ends = self.topo, getattr(self, "_seam_ends", None)
+        if ends is None or j not in ends or sp.prim.kind != AXIAL or not isinstance(cv, CCircle) or getattr(self, "_seam_path", None) is not None:
+            return None
+        o = ends[1] if j == ends[0] else ends[0]
+        if o in self._ring_vertex:
+            return None
+        (u, uo), (v, _) = sp.uv(topo.vpos[[j, o]])
+        if abs(math.remainder(float(uo - u), 2.0 * math.pi)) * prim_radius(sp.prim) <= 1e-6:
+            return None
+        ring = {k for L in loops[:2] for ch in L.chains if j in ch.verts for k in ch.edges}
+        if any(not set(topo.e_faces[k]) <= set(rf) for k in topo.v_edges.get(j, ()) if k not in ring):
+            return None
+        c = sp.iso_u_curve(float(uo))
+        if c is None:
+            return None
+        q = _keep(c).Value(float(v))
+        t = float(np.ravel(cv.param(np.array([[q.X(), q.Y(), q.Z()]])))[0])
+        at = lambda t: np.asarray(cv.point(np.array([t])), float).reshape(3)
+        off = lambda t: math.remainder(float(sp.uv(at(t)[None, :])[0][0] - uo), 2.0 * math.pi)
+        # (a circle not quite around the cone's own axis, a noisy mesh's, has its point of that u a little further on)
+        for _ in range(8):
+            if abs(off(t)) <= 1e-12:
+                break
+            t -= off(t) * 1e-4 / (math.remainder(off(t + 1e-4) - off(t), 2.0 * math.pi) or 1e-4)
+        X = at(t)
+        if abs(off(t)) > 1e-9:
+            return None
+        V = TopoDS_Vertex()
+        BRep_Builder().MakeVertex(V, gp_Pnt(*map(float, X)), 1e-7)
+        self._ring_vertex[j] = (V, X)
+        return X
+
     def _make_seam(self, R: Region, sp: SurfParam, loops, new_edges, bump_vertex):
         """
         Region closed 360 degrees: needs a seam edge from vertex A of the
@@ -18869,6 +20509,8 @@ class Engine:
             return out
 
         L1, L2 = loops[:2]
+        moved = self._ring_vertex
+        at = lambda J: np.array([moved[j][1] if j in moved else topo.vpos[j] for j in J])
         path = getattr(self, "_seam_path", None)
         if path is not None:
             A, B, edges = path
@@ -18880,8 +20522,8 @@ class Engine:
             return None, "rings with no vertices"
         # A: L1's first surviving vertex (forced if L1 is a closed circle);
         # B: the one in L2 with the closest u
-        u1, _ = sp.uv(topo.vpos[v1])
-        u2, _ = sp.uv(topo.vpos[v2])
+        u1, _ = sp.uv(at(v1))
+        u2, _ = sp.uv(at(v2))
         cands = []
         for ia, ja in enumerate(v1):
             du = np.abs(np.angle(np.exp(1j * (u2 - u1[ia]))))
@@ -18893,13 +20535,19 @@ class Engine:
         r_eff = prim_radius(R.prim)
 
         ok = [c for c in cands if c[0] * r_eff <= self.max_edge_tol]
-        best = max(ok, key=lambda c: (self._seam_clearance(loops, sp, c[1], c[2], r_eff), -c[0])) if len(ok) > 1 else (ok[0] if ok else cands[0])
+        def margin(c):
+            cl = self._seam_clearance(loops, sp, c[1], c[2], r_eff)
+            return (cl >= 0, -self._seam_overhang(loops, sp, c[1], c[2]), cl, -c[0])
+
+        best = max(ok, key=margin) if len(ok) > 1 else (ok[0] if ok else cands[0])
         du, A, B = best
         if du * r_eff > self.max_edge_tol:
             return None, f"seam: no aligned vertex on the second ring (deviation {du * r_eff:.1e} mm)"
-        uA = float(sp.uv(topo.vpos[A][None, :])[0][0])
-        vA = float(sp.uv(topo.vpos[A][None, :])[1][0])
-        vB = float(sp.uv(topo.vpos[B][None, :])[1][0])
+        # (on the vertex where several edges meet, and off the whole circle's, where they aren't in line)
+        on = B if A in moved or (len(L1.chains) == 1 and L1.chains[0].closed and len(L2.chains) > 1) else A
+        uA = float(sp.uv(at([on]))[0][0])
+        vA = float(sp.uv(at([A]))[1][0])
+        vB = float(sp.uv(at([B]))[1][0])
         if sp.periodic_v:
             vB = vA + float(np.angle(np.exp(1j * (vB - vA))))
         curve = sp.iso_u_curve(uA)
@@ -18909,9 +20557,12 @@ class Engine:
         # real distances of the vertices from the seam curve
         for j, t in ((A, vA), (B, vB)):
             q = curve.Value(t)
-            bump_vertex(j, float(np.linalg.norm(topo.vpos[j] - np.array([q.X(), q.Y(), q.Z()]))))
-        VA = td_Vertex(topo.vmap.FindKey(A + 1))
-        VB = td_Vertex(topo.vmap.FindKey(B + 1))
+            far = float(np.linalg.norm(at([j])[0] - np.array([q.X(), q.Y(), q.Z()])))
+            if j not in moved:
+                bump_vertex(j, far)
+            elif far > 5e-8:  # (on its circle, which on a noisy mesh isn't quite on this surface)
+                grow_vertex_tolerance(moved[j][0], far)
+        VA, VB = (moved[j][0] if j in moved else td_Vertex(topo.vmap.FindKey(j + 1)) for j in (A, B))
         if vB > vA:
             me = _keep(BRepBuilderAPI_MakeEdge(curve, VA, VB, vA, vB))
             fwd_from_A = True
@@ -19072,7 +20723,8 @@ class Engine:
                 for s in range(len(items)):
                     e, f, _ = items[s]
                     v0 = te_FirstVertex(td_Edge(e)) if f else te_LastVertex(td_Edge(e))
-                    if topo.vmap.FindIndex(v0) - 1 == start_vertex or v0.IsSame(topo.vmap.FindKey(start_vertex + 1)):
+                    if topo.vmap.FindIndex(v0) - 1 == start_vertex or v0.IsSame(topo.vmap.FindKey(start_vertex + 1)) or (
+                            start_vertex in self._ring_vertex and v0.IsSame(self._ring_vertex[start_vertex][0])):
                         items = items[s:] + items[:s]
                         break
                 else:
@@ -19856,6 +21508,23 @@ def _arc_chains(topo: "Topo", tol: Optional[float] = None):
             # takes only an exact or near-coaxial curve for it).
             if len(cat) >= 2 or (tol is not None and seq[0] != seq[-1] and float(bt_Tolerance(topo.edges[e0])) > 2.0 * tol):
                 out.append((cat, seq, sorted(facce)))
+    # ⚠️ A RIM WITH NO CORNER ON IT HAS NO END TO START FROM. Two known faces that meet all round a third's hole share a
+    # ring of edges, every vertex of it between two of them: test12's round boss, a B-spline in one piece, kept its two
+    # rims in 51 and 52 segments. From any of its vertices, back to it.
+    for e0 in range(nE) if KNOWN else ():
+        if e0 in usato or not lin[e0] or len(set(ef.get(e0, ()))) != 2:
+            continue
+        cat, seq = [e0], list(topo.e_verts[e0])
+        while seq[-1] != seq[0] and len(ve[seq[-1]]) == 2:
+            nxt = [k for k in ve[seq[-1]] if k != cat[-1]]
+            if not nxt or nxt[0] in usato or not lin[nxt[0]]:
+                break
+            cat.append(nxt[0])
+            a, b = topo.e_verts[nxt[0]]
+            seq.append(b if a == seq[-1] else a)
+        usato.update(cat)
+        if seq[-1] == seq[0] and len(cat) >= 3:
+            out.append((cat, seq, sorted(set(ef[e0]))))
     return out
 
 
@@ -20280,6 +21949,35 @@ def _plane_circle(P: np.ndarray, pl: "Prim"):
     return CCircle(c, n, X, np.cross(n, X), float(r))
 
 
+def _through_ends(cv, P: np.ndarray, tol: float):
+    """
+    ⚠️ A FITTED CIRCLE PASSES BY ITS ENDS, NOT THROUGH THEM. The vertex's tolerance closed the gap in memory; STEP carries
+    none, and the reader put an edge a micron long in the wire of five faces of test19 (0.8-3.6 mm2), valid, that BRepMesh
+    then laid at no deflection over 2 microns: holes in every viewer. The circle in cv's plane, tilted to hold both ends
+    of the open chain P, its centre on their bisector where the other vertices lie best; cv as it was if it isn't a
+    circle, holds them already, or the others would come off it by more than tol.
+    """
+    if not isinstance(cv, CCircle) or len(P) < 3 or float(np.abs(cv.dist(P[[0, -1]])).max()) <= 1e-6:
+        return cv
+    d = P[-1] - P[0]
+    h = 0.5 * float(np.linalg.norm(d))
+    if h <= 1e-9:
+        return cv
+    d = d / (2.0 * h)
+    n = cv.n - float(cv.n @ d) * d
+    if float(np.linalg.norm(n)) < 0.9 * float(np.linalg.norm(cv.n)):
+        return cv
+    n = n / np.linalg.norm(n)
+    y = np.cross(n, d)
+    Q = P[1:-1] - 0.5 * (P[0] + P[-1])
+    a, b = Q @ d, Q @ y
+    if float(b @ b) <= 1e-18:
+        return cv
+    k = float(b @ (a * a + b * b - h * h)) / (2.0 * float(b @ b))
+    c = CCircle(0.5 * (P[0] + P[-1]) + k * y, n, d, y, math.hypot(h, k))
+    return c if float(np.abs(c.dist(P)).max()) <= max(tol, 1.2 * float(np.abs(cv.dist(P)).max())) else cv
+
+
 def _chain_spline(P: np.ndarray, max_turn_deg: float = 25.0) -> Optional["CGeom"]:
     """
     Cubic B-spline INTERPOLATING the chain's vertices, for a smooth chain
@@ -20676,9 +22374,9 @@ def _worker_arcs(task):
     None if the shape read back doesn't give the same chains."""
     import pickle
 
-    global _W_ARCS, MESH_DIGITS
-    path, tol, idx, digits, seams = task
-    MESH_DIGITS = digits
+    global _W_ARCS, MESH_DIGITS, KNOWN
+    path, tol, idx, digits, seams, known = task
+    MESH_DIGITS, KNOWN = digits, known
     if _W_ARCS is None or _W_ARCS[0] != path:
         sh = _TopoDS.TopoDS_Shape()
         _st(_BRepTools.BRepTools, "Read")(sh, path, BRep_Builder())
@@ -20734,7 +22432,7 @@ def _arcs_speculate(shape, tol: float, memo: Optional[set], cost: List[int], thr
         heavy = [c for c in order if cost[c] > 0.25 * tot / n]
         light = [c for c in order if cost[c] <= 0.25 * tot / n]
         m = max(1, min(len(light), 2 * n))
-        tasks = [(path, tol, [c], MESH_DIGITS, seams) for c in heavy] + [(path, tol, light[q::m], MESH_DIGITS, seams) for q in range(m) if light[q::m]]
+        tasks = [(path, tol, c, MESH_DIGITS, seams, KNOWN) for c in [[c] for c in heavy] + [light[q::m] for q in range(m) if light[q::m]]]
         spec: dict = {}
         for part in pool.map(_worker_arcs, tasks):
             if part is None:
@@ -20757,7 +22455,7 @@ def _arcs_speculate(shape, tol: float, memo: Optional[set], cost: List[int], thr
                 pass
 
 
-def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None, threads: int = 1, seams: bool = False, _only: Optional[set] = None, _topo=None, _n_cands: Optional[int] = None):
+def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None, threads: int = 1, seams: bool = False, _only: Optional[set] = None, _topo=None, _n_cands: Optional[int] = None, _retry: int = 0, skip: Sequence[np.ndarray] = ()):
     """
     Replaces every chain of segments running between the SAME two faces
     with the curve it really sits on. In order of preference:
@@ -20775,13 +22473,15 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
     near-coaxial axes (_near_coax_circle) or, between analytic surfaces, their
     meet (_meet_spline). Every replacement is checked on BOTH faces touching
     it, and at the end the whole part is rechecked: if something doesn't
-    hold up, all of them are given up at once.
+    hold up, the curves of the faces that broke are given up and the rest
+    done again, and all of them at once if that can't mend it.
     With seams, what took none of these is tried last as the smooth curve of
     a zigzag between two faces that agree along it (see _seam_curve, and
     main() for why that waits for its own passes).
     With threads > 1 the chains are judged first on the worker processes
     (see _arcs_speculate); the result is the same as on one core.
     (_only, _topo, _n_cands: the workers' own call, see _worker_arcs)
+    skip: per face to leave alone, its vertices - no chain between two of them is touched (see _known_pass).
     """
     t0 = time.perf_counter()
     topo = Topo(shape) if _topo is None else _topo
@@ -20813,9 +22513,11 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
     fatti = n_exact = n_closed = n_spline = 0
     vt_backup: Dict[int, float] = {}
     sliver = 0.0  # summed area between the replaced polylines and their curves
+    meshes_ok = {}  # face -> it triangulated before its arcs (try_curve)
     n_faired = n_seam = n_join = n_over = 0
     new_keys: list = []  # chains refused in this call (the workers send them back)
     passed: list = []  # ...and (key, fair) of the curves that passed
+    placed: list = []  # (key, faces) of every curve put in, for the final check
     spec: Optional[dict] = None  # here, the workers' verdicts: key -> fair, None if refused
     n_trusted = 0
 
@@ -20855,6 +22557,7 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
                     return False
                 # (an edge's number is this process's own: the arc is named here)
                 if try_curve(cat, seq, facce, ("seam", arc) if arc is not None else spec[key], trusted=True):
+                    placed.append((key, facce))
                     return True
         # (a worker reports only what it judged on the pass's starting
         # state: an earlier piece of the same chain may have bumped a vertex
@@ -20871,8 +22574,10 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
             memo.add(key)
             if clean:
                 new_keys.append(key)
-        if ok and key is not None and clean:
-            passed.append((key, fair))
+        if ok and key is not None:
+            placed.append((key, facce))
+            if clean:
+                passed.append((key, fair))
         return bool(ok)
 
     def try_curve(cat, seq, facce, fair, trusted=False) -> Optional[bool]:
@@ -20906,9 +22611,15 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
         else:
             dev_retta = math.inf
         pa, pb = prim_of(facce[0]), prim_of(facce[1])
-        if pa is not None and pb is not None and pa.kind == PLANE and pb.kind == PLANE:
-            return False  # two planes meet along a line: nothing to snap
         seam_only = not isinstance(fair, bool)
+        # ⚠️ THE BORDER OF TWO KNOWN FACES IS ONE EDGE, STRAIGHT OR NOT. Phase A takes the vertices off a straight border
+        # - when its merge holds: test19's last one didn't, for one 1e-4 mm2 face of its raised letters, and 256 borders
+        # within the tolerance of a line stayed in up to 13 pieces.
+        # (not on a face no wider than that: a band of test19 0.4 x 0.001 mm got its two sides crossed)
+        flat = (KNOWN and not closed and not seam_only and len(cat) >= 2 and dev_retta <= tol
+                and min(float(topo.areas[fi]) for fi in facce) >= 4.0 * tol * float(seg.sum()))
+        if pa is not None and pb is not None and pa.kind == PLANE and pb.kind == PLANE and not flat:
+            return False  # two planes meet along a line: nothing to snap
         # the polyline is a chord of the true curve: between two vertices the
         # curve may stand off by the chord's sag, never by more than a slice
         # of the segment (a 45-degree step sags by a tenth of its chord)
@@ -20975,6 +22686,28 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
             cv = choose_curve([ms], Pq, tol, scale=diag, arc_tol=arc_tol) if ms is not None else None
             if cv is not None:
                 near = max(tol, min(arc_tol, 0.5 * float(bt_Tolerance(topo.edges[cat[0]]))))
+        # ⚠️ ...AND A CHAIN WHERE THE MEET HAS NO CLOSED FORM: test18's r7 cross
+        # bore runs into the r12.15 wall along 32 segments, its vertices 7e-4 -
+        # 1.9e-3 off both cylinders. No circle explains a saddle, and the
+        # spline through the vertices (3. below) stands off both faces as far
+        # as they do: it stayed a polyline. The vertices walked onto both
+        # surfaces at once (_meet_points) give the meet itself, held like the
+        # exact curves above: off the vertices no farther than the chain's
+        # edges already stand. (Only where the vertices stand off a face past
+        # the tolerance: on both within it the spline through them holds, and
+        # test15's torus x cylinder rail, which it had, stayed 14 segments when
+        # the meet came first and then failed a later check.)
+        if (cv is None and not chord and not closed and not seam_only and len(cat) >= 3 and pa is not None and pb is not None
+                and FREE not in (pa.kind, pb.kind) and not (pa.kind == PLANE and pb.kind == PLANE)
+                and max(float(np.abs(pa.dist(P)).max()), float(np.abs(pb.dist(P)).max())) > tol):
+            Qm = _meet_points(pa, pb, P, tol)
+            if Qm is None:
+                Qm = _meet_points(pa, pb, P, tol, ext=0.0)
+            ms = _chain_spline(Qm) if Qm is not None else None
+            if ms is not None:
+                vtol = min(max(tol, 1.1 * max(float(bt_Tolerance(topo.edges[k])) for k in cat)), arc_tol)
+                cv = choose_curve([ms], Pq, vtol, scale=diag, arc_tol=arc_tol)
+                exact = cv is not None
         if chord and cv is None:
             if Log.level <= 10:
                 Log.debug(f"  arc: chord at {np.round(0.5 * (P[0] + P[-1]), 2)}: no curve ({pa.label() if pa else '-'} x {pb.label() if pb else '-'}, exact {len(ex_c)}"
@@ -21046,7 +22779,11 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
                 if g_ is not None:
                     cv, seam, lim_p = cc_, True, lim_s
                     seam_info = f" over {len(cat)} pieces, gap {g_:.1e} lim {lim_s:.1e}"
+        if KNOWN and not exact and not closed and not seam:
+            cv = _through_ends(cv, P, tol)
         where = f"chain of {len(cat)} at {np.round(P[len(P) // 2], 2)}"
+        if cv is None and flat:
+            cv = CLine(P[0].copy(), dr)
         if cv is None:
             Log.debug(f"  arc: {where}: no curve (exact candidates {len(ex_c)})" + (" [seam]" if seam_only else ""))
             return False
@@ -21199,6 +22936,20 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
                         Log.debug(f"  arc: {where}: face {fi} " + (f"area {a_old:.4f} -> {a_new:.4f} (crescent {crescent:.1e})" if ok_f else "invalid: " + ", ".join(check_detail(F_new, 3))))
                     buono = False
                     break
+                # ⚠️ NOR LEAVE A FACE THE MESHER CAN'T TRIANGULATE: a hole in every
+                # viewer. On test18 the border arcs of a hint's 33 mm2 B-spline
+                # patch passed BRepCheck and the area test, and BRepMesh then
+                # covered 0.002 mm2 of it at any deflection: 2 mm off the mesh
+                # in tools/qa.py. (B-spline faces only, each one's old state
+                # measured once.)
+                if face_surface_type(F_new) == _GeomAbs.GeomAbs_BSplineSurface:
+                    mk = (id(topo), fi)
+                    if mk not in meshes_ok:
+                        meshes_ok[mk] = _face_meshes(copy_shape(topo.faces[fi]), 2.0 * tol)
+                    if meshes_ok[mk] and not _face_meshes(copy_shape(F_new), 2.0 * tol):
+                        Log.debug(f"  arc: {where}: face {fi} would no longer triangulate")
+                        buono = False
+                        break
                 # (nor cross its neighbor past their shared vertex: see _cusp_crossing)
                 if _cusp_crossing(F_new, E):
                     Log.debug(f"  arc: {where}: crosses a neighboring edge of face {fi} past their vertex")
@@ -21320,6 +23071,8 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
                     hi -= 1
 
     def one(cat, seq, facce):
+        if any(float(np.linalg.norm(V - topo.vpos[seq[0]], axis=1).min()) < 1e-5 and float(np.linalg.norm(V - topo.vpos[seq[-1]], axis=1).min()) < 1e-5 for V in skip):
+            return
         if tuple(cat) in run_ids:
             # a run of lines and curves: its circles over the pieces beside
             # them, then one seam curve (or two halves of it) for the lines
@@ -21397,7 +23150,7 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
         # (a chain with no corner to cut is halved straight away: test13's
         # rail, once the needle at its end was gone, had nothing left to
         # cut it, and its 87 segments stayed where the halves pass)
-        if not work and len(cat) >= 8 and seq[0] != seq[-1]:
+        if not work and len(cat) >= 8 and (KNOWN or seq[0] != seq[-1]):  # (a ring no circle holds: two curves)
             h = len(cat) // 2
             work = [(cat[:h], seq[: h + 1], 1), (cat[h:], seq[h:], 1)]
         # (a short one is tried without its last segment, then without its
@@ -21512,8 +23265,24 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
         # below what a wrong arc does.
         male = f"volume {v0:.4f} -> {v1:.4f}"
     if male:
+        # ⚠️ ONE BROKEN FACE IS NOT THE PART. On test19 (3DBenchy, 2,622 faces)
+        # 959 arcs, each good on its own two faces, left one wire crossing
+        # itself: every one was thrown away, the seams after them too, and
+        # the file came out with 17,862 lines where 9,000 edges would do. The
+        # arcs of the faces that broke are refused and the pass done again
+        # (three times at most: a face can break only once its neighbor's
+        # arcs are gone). The faces are read before the vertices they were
+        # built with get their tolerances back.
+        drop: set = set()
+        if memo is not None and _retry < 3 and male.startswith("BRepCheck"):
+            bad = {fi for fi in {i for _, fs in placed for i in fs} if is_valid(topo.faces[fi]) and not is_valid(rs.Apply(topo.faces[fi]))}
+            drop = {k for k, fs in placed if not bad.isdisjoint(fs)}
         for j, t in vt_backup.items():
             set_tolerance(td_Vertex(topo.vmap.FindKey(j + 1)), t)
+        if drop:
+            memo |= drop
+            Log.info(f"{title}: {len(bad)} faces broken by their arcs ({male}): done again without those {len(drop)}")
+            return snap_arcs(shape, tol, title, memo, threads, seams, _retry=_retry + 1, skip=skip)
         Log.warn(f"{title}: {fatti} arcs rejected all together ({male})")
         return shape, 0
     n0, n1 = len(topo.edges), len(Topo(nuovo).edges)
@@ -21588,7 +23357,7 @@ def _turn_ref(rs) -> float:
     return 0.75 * float(np.median(a)) if a else 0.0
 
 
-def _measure_mesh_sag(regions: List[Region], tol_fit: float) -> Optional[float]:
+def _measure_mesh_sag(regions: List[Region], tol_fit: float, err: float = 0.0) -> Optional[float]:
     """
     How far the mesh's facets sag below the surfaces they tessellate: the
     exporter's chord tolerance, measured where nobody can doubt the surface
@@ -21602,7 +23371,8 @@ def _measure_mesh_sag(regions: List[Region], tol_fit: float) -> Optional[float]:
     most). test8's legitimate sags run up to four times their 90th
     percentile: its exact r0.3 torus at 0.045 is left out of the
     reference (0.029) and still well within the engine's cap, twice that
-    plus twice the tolerance. None with fewer than five.
+    plus twice the tolerance. None with fewer than five. err: a region is
+    exact within that too (the known faces of a mesh with an error of its own).
     """
     s = []
     for R in regions:
@@ -21615,7 +23385,7 @@ def _measure_mesh_sag(regions: List[Region], tol_fit: float) -> Optional[float]:
             r = abs(p.r0)
         else:
             continue
-        if R.rms <= _exact_rms(p, r, tol_fit) and len(R.faces) >= 8 and R.sag <= 0.1 * r:
+        if R.rms <= max(_exact_rms(p, r, tol_fit), err) and len(R.faces) >= 8 and R.sag <= 0.1 * r:
             s.append((float(R.sag), r))
     if len(s) < 5:
         return None
@@ -21695,7 +23465,7 @@ def _region_radius(R: Region) -> Optional[float]:
     return None
 
 
-def _measure_mesh_turn(regions: List[Region], tol_fit: float):
+def _measure_mesh_turn(regions: List[Region], tol_fit: float, err: float = 0.0):
     """
     ⚠️ SOME EXPORTERS LIMIT THE ANGLE, NOT THE SAG. test16's chords turn
     about 10 degrees wherever the radius is: its exact r 1.5-3 fillets sag
@@ -21723,7 +23493,7 @@ def _measure_mesh_turn(regions: List[Region], tol_fit: float):
         r = _region_radius(R)
         if r is None or r <= 0 or R.prim.kind == FREE:
             continue
-        if R.rms <= _exact_rms(R.prim, r, tol_fit) and len(R.faces) >= 8 and R.sag <= 0.1 * r:
+        if R.rms <= max(_exact_rms(R.prim, r, tol_fit), err) and len(R.faces) >= 8 and R.sag <= 0.1 * r:
             s.append((r, float(R.sag), R.prim.kind == AXIAL and abs(R.prim.slope) >= 1e-3))
     if len(s) < 5:
         return None
@@ -21793,6 +23563,10 @@ class Hint:
     areas: Optional[np.ndarray] = None  # each point's triangle area (files from the viewer)
     max_dev: Optional[float] = None  # edge tolerance ceilings its surface may stand off the vertices AND the facets (tools/contours.py)
     surface: Optional["Prim"] = None  # the cylinder, cone, torus or sphere tools/contours.py found holding its vertices (a start, see fit_hint)
+    # (known_faces:)
+    known: bool = False  # a face of the CAD, all of it and nothing else
+    tris: Optional[np.ndarray] = None  # its triangles, n x 3 x 3, as the exporter wrote them
+    row: Optional[np.ndarray] = None  # what they lie on (stl_order.surfaces); None: a hand fix, its type is the user's
 
 
 def load_hints(path: str) -> List[Hint]:
@@ -21802,7 +23576,7 @@ def load_hints(path: str) -> List[Hint]:
     with open(path, "r", encoding="utf-8") as fh:
         d = json.load(fh)
     out: List[Hint] = []
-    for k, g in enumerate(d.get("groups", []) if isinstance(d, dict) else []):
+    for k, g in enumerate(_hint_units(d.get("groups", []), UNIT) if isinstance(d, dict) else []):
         kind = str(g.get("type", "auto")).strip().lower().replace("-", "").replace("_", "").replace(" ", "")
         kind = {"bspline": "freeform", "free": "freeform", "spline": "freeform"}.get(kind, kind)
         if kind not in HINT_KINDS:
@@ -22111,19 +23885,35 @@ def _hint_holes(topo, G: List[int], taken: Set[int]) -> List[int]:
     return sorted(gs | add) if add else G
 
 
-def _hint_halves(topo, G: List[int], min_faces: int) -> List[List[int]]:
+def _hint_halves(topo, G: List[int], min_faces: int, azim: bool = False) -> List[List[int]]:
     """
     A ring of facets cut in two, at the median of the facets' centres across
     one of its principal directions (the longest first, as
     PatchFiller.pieces cuts), into 2 to 4 connected pieces none of them a
     ring any more; [] if no direction gives that.
+    azim: first by where the normals point.
+    ⚠️ A WALL GOING ROUND, CUT ACROSS ITS CENTRES, STILL GOES ROUND. test18's
+    leg (a loft, 1,847 facets, its normals within 28 degrees of perpendicular
+    to the leg): one piece of 471 facets went 166 degrees round, no patch
+    flattens that, not at 30 x the tolerance. Where the normals lie near a
+    plane, the median of their angle in it gives two pieces, each half the
+    turn.
     """
     C = np.array([topo.cents[i] for i in G])
     w = np.array([topo.areas[i] for i in G])
     c = (C * w[:, None]).sum(axis=0) / max(float(w.sum()), 1e-300)
     small = max(min_faces, 2)
+    cuts, spare = [], []
+    if azim:
+        N = np.array([topo.norms[i] for i in G], float)
+        sv, vt = np.linalg.svd(N * np.sqrt(w)[:, None], full_matrices=False)[1:]
+        if sv[2] <= 0.15 * sv[0]:
+            ph = np.arctan2(N @ vt[1], N @ vt[0])
+            mu = math.atan2(float((w * np.sin(ph)).sum()), float((w * np.cos(ph)).sum()))
+            cuts.append(("the normals' azimuth", np.angle(np.exp(1j * (ph - mu)))))
     for ax in np.linalg.svd((C - c) * np.sqrt(w)[:, None], full_matrices=False)[2]:
-        x = (C - c) @ ax
+        cuts.append((np.round(ax, 2), (C - c) @ ax))
+    for ax, x in cuts:
         m = float(np.median(x))
         comps = []
         for half in ({i for i, t in zip(G, x) if t <= m}, {i for i, t in zip(G, x) if t > m}):
@@ -22138,14 +23928,19 @@ def _hint_halves(topo, G: List[int], min_faces: int) -> List[List[int]]:
                 break
             near[0] |= g
         out = [sorted(g) for g in out]
-        Log.debug(f"  hand fix: ring of {len(G)} facets cut across {np.round(ax, 2)}: pieces {[len(g) for g in out]}")
-        if 2 <= len(out) <= 4 and not any(_is_ring(topo, g) for g in out):
-            return out
-    return []
+        Log.debug(f"  hand fix: ring of {len(G)} facets cut across {ax}: pieces {[len(g) for g in out]}")
+        if 2 <= len(out) <= 4:
+            if not any(_is_ring(topo, g) for g in out):
+                return out
+            # (azim: pieces with a hole left, cut again by the caller - p24's round along a closed outline, 8,269
+            # facets with other hints' faces inside it, has one in either half whichever way it is cut)
+            spare = spare or out
+    return spare if azim else []
 
 
 def fit_hint(kind: str, topo, G: List[int], tol: float, min_faces: int, allow_free: bool = True, near: Optional[float] = None,
-             surface: Optional[Prim] = None, arcs_cap: float = math.inf) -> List[Tuple[Prim, List[int]]]:
+             surface: Optional[Prim] = None, arcs_cap: float = math.inf,
+             parts: Optional[List[List[int]]] = None) -> List[Tuple[Prim, List[int]]]:
     """
     The surfaces of a hand-fixed group of facets, of the type the user chose
     ("auto": the simplest quadric holding the vertices within twice the
@@ -22172,18 +23967,20 @@ def fit_hint(kind: str, topo, G: List[int], tol: float, min_faces: int, allow_fr
         # closed spline outline (7,081 facets): one half held, the other - round the outline's tight end - not at
         # 30 x the tolerance, and the whole hint went back to the seeds (51 faces, a mosaic). In quarters every
         # piece held within 7.6e-3. A free-form patch only: a tube is one by construction.
-        ring = _is_ring(topo, G)
-        todo = [(F, 0) for F in (_hint_halves(topo, G, min_faces) if ring else [G])]
+        # (parts: the group whole has failed already, see apply_hints)
+        azim = parts is not None
+        ring = azim or _is_ring(topo, G)
+        todo = [(F, 0) for F in (parts if azim else _hint_halves(topo, G, min_faces) if ring else [G])]
         out = []
         while todo:
             F, depth = todo.pop(0)
             # (cut before widening: a piece takes the 10 and 30 x tolerances only once it can't be cut further)
             last = k_ != "freeform" or depth >= HINT_SPLITS
-            p = checked(_hint_tube(topo, F, tol) if k_ == "tube" else
+            p = None if azim and not last and _is_ring(topo, F) else checked(_hint_tube(topo, F, tol) if k_ == "tube" else
                         _hint_free(topo, F, tol, min_faces, (1.0, 3.0, 10.0, 30.0) if last or depth == 0 and not ring else (1.0, 3.0),
                                    arcs_cap), F)
             if p is None and not last:
-                sub = _hint_halves(topo, F, min_faces)
+                sub = _hint_halves(topo, F, min_faces, azim)
                 if sub:
                     Log.debug(f"  hand fix: no {k_} holds {len(F)} of its {len(G)} facets: cut in {len(sub)}")
                     todo += [(g, depth + 1) for g in sub]
@@ -22332,6 +24129,72 @@ def _hint_rim(topo, pieces, Rs, busy: Set[int], tol_fit: float, min_faces: int, 
     return out_p, out_R
 
 
+# _hint_bends: facets of a piece, its share of the area, ratio of the turning
+# rates of the two classes, the log-rate's median jump across the cut
+BEND_TRIS, BEND_SHARE, BEND_RATIO, BEND_JUMP = 30, 0.1, 3.0, 0.5
+
+
+def _hint_bends(topo, G: List[int]) -> List[List[int]]:
+    """
+    A group of facets cut where its normals start to turn faster, or [].
+    ⚠️ A ROUND TANGENT TO A FREE-FORM WALL IS ANOTHER FACE. Across a tangent
+    edge there is no dihedral: p24's round along a spline outline (r 2-4) and
+    the wall it rounds reach here as one group of 8,269 facets, and its patches
+    held the vertices with a bulge of 0.95 mm between them. The normals turn
+    7 x faster on the round. The facets are parted in two by that rate (Otsu
+    on its log), the classes smoothed by their neighbours, pieces under
+    BEND_TRIS facets back to the piece around them. Only for a hint nothing
+    holds: on every group (tools/contours.py) it cost test18 its arcs.
+    """
+    if len(G) < 2 * BEND_TRIS:
+        return []
+    Gs = set(G)
+    turn: Dict[int, List[float]] = {i: [] for i in G}
+    for i in G:
+        for k in topo.f_edges[i]:
+            for j in topo.e_faces[k]:
+                if j in Gs and j != i:
+                    a, b = topo.e_verts[k]
+                    t = topo.vpos[b] - topo.vpos[a]
+                    d = topo.cents[j] - topo.cents[i]
+                    d = d - t * float(d @ t) / max(float(t @ t), 1e-300)
+                    turn[i].append(math.acos(max(-1.0, min(1.0, float(topo.norms[i] @ topo.norms[j])))) / max(float(np.linalg.norm(d)), 1e-9))
+    q = np.log(np.maximum([np.mean(turn[i]) if turn[i] else 0.0 for i in G], 1e-4))
+    A = np.array([topo.areas[i] for i in G])
+    o = np.sort(q)
+    n = len(o)
+    w = np.arange(1, n) / n
+    c = np.cumsum(o)[:-1]
+    m0, m1 = c / np.arange(1, n), (o.sum() - c) / np.arange(n - 1, 0, -1)
+    j = int(np.argmax(w * (1.0 - w) * (m1 - m0) ** 2))
+    hi = q > 0.5 * (o[j] + o[j + 1])
+    if hi.all() or not hi.any() or min(A[hi].sum(), A[~hi].sum()) < BEND_SHARE * A.sum() \
+            or float(np.median(q[hi]) - np.median(q[~hi])) < math.log(BEND_RATIO):
+        return []
+    cls = dict(zip(G, hi.tolist()))
+    near = {i: [j for j in topo.adj[i] if j in Gs] for i in G}
+    for _ in range(3):
+        cls = {i: (not c) if 2 * sum(cls[j] != c for j in near[i]) > len(near[i]) else c for i, c in cls.items()}
+    for _ in range(100):
+        P = sorted((g for v in (True, False) for g in _face_groups([i for i in G if cls[i] is v], topo.adj)), key=lambda g: (len(g), min(g)))
+        if len(P[0]) >= BEND_TRIS or len(P) == 1:
+            break
+        for i in P[0]:
+            cls[i] = not cls[i]
+    if len(P) < 2 or len(P[0]) < BEND_TRIS:
+        return []
+    lq = dict(zip(G, q.tolist()))
+    if float(np.median([abs(lq[i] - lq[j]) for i in G for j in near[i] if cls[i] != cls[j]])) < BEND_JUMP:
+        return []  # (the rate changes gradually there: one surface)
+    return [sorted(g) for g in P]
+
+
+# A contours free-form hint nothing holds goes to the seeds where one of their
+# regions has this much of its area: cut in patches, test15's 1,424 mm2 group
+# lost the exact tori and arcs round the one B-spline that has 77% of it.
+HINT_SEED_SHARE = 0.7
+
+
 def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float, min_faces: int, allow_free: bool = True, eng=None) -> List[Region]:
     """
     The hand-fixed groups as regions of their own (R.forced = the Hint),
@@ -22379,31 +24242,53 @@ def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float
             # its verdict says more)
             h.result = h.result or f"only {len(G)} facet{'s' if len(G) != 1 else ''} of it left to fit"
             continue
-        pieces = fit_hint(h.kind, topo, G, tol_fit, min_faces, allow_free, near=HINT_NEAR if h.max_dev is not None else None,
-                          surface=h.surface, arcs_cap=(h.max_dev or HINT_MAX_DEV) * max_edge_tol)
-        if not pieces:
-            h.result = f"no {h.kind} fits its {len(G)} facets"
-            Log.warn(f"{tag}: {h.result} - left to the automatic segmentation")
-            continue
-        Rs = [describe_region(pr, topo, F) for pr, F in pieces]
-        worst, cap = max(R.max_res for R in Rs), (h.max_dev or HINT_MAX_DEV) * max_edge_tol
-        if h.max_dev is not None:
-            # (a hint no one picked - tools/contours.py's: on test12 a free-form patch within 12 microns of the
-            # vertices had its facets 0.16 mm off it, and its edges' tolerance went 0.08 -> 0.29 mm)
-            # A free-form patch only: a plane, cylinder, cone... the vertices lie on has its facets off it by the
-            # chords' sag, as the CAD tessellated it (test9's coarse cylinders r 250-400 mm: vertices 1e-7 mm,
-            # facets 0.12 mm - three planes each before).
-            worst = max(worst, max((R.sag for R in Rs if R.prim.kind == FREE), default=0.0))
-            # ⚠️ ...AND THE CHORDS' OWN SAG ON COARSE FACETS: test9's top rim blend (15 triangles, edges 3.4 mm) took
-            # a patch through its vertices 0.061 mm off its facets, past 0.059 - the chords of a 10 mm round hold
-            # 0.05 of that - and stayed eight flats, single triangles. Up to 1.5 x what the chords hold, within 2.5
-            # caps; test9's fine faces (edges 0.15 mm, chords 2e-3) whose patches stood 0.07-0.1 off are still out.
+        def held(parts=None):
+            """(pieces, their regions, why they won't do)"""
+            pieces = fit_hint(h.kind, topo, G, tol_fit, min_faces, allow_free, near=HINT_NEAR if h.max_dev is not None else None,
+                              surface=h.surface, arcs_cap=(h.max_dev or HINT_MAX_DEV) * max_edge_tol, parts=parts)
+            if not pieces:
+                return [], [], f"no {h.kind} fits its {len(G)} facets"
+            Rs = [describe_region(pr, topo, F) for pr, F in pieces]
+            worst, cap = max(R.max_res for R in Rs), (h.max_dev or HINT_MAX_DEV) * max_edge_tol
+            if h.max_dev is not None:
+                # (a hint no one picked - tools/contours.py's: on test12 a free-form patch within 12 microns of the
+                # vertices had its facets 0.16 mm off it, and its edges' tolerance went 0.08 -> 0.29 mm)
+                # A free-form patch only: a plane, cylinder, cone... the vertices lie on has its facets off it by the
+                # chords' sag, as the CAD tessellated it (test9's coarse cylinders r 250-400 mm: vertices 1e-7 mm,
+                # facets 0.12 mm - three planes each before).
+                worst = max(worst, max((R.sag for R in Rs if R.prim.kind == FREE), default=0.0))
+                # ⚠️ ...AND THE CHORDS' OWN SAG ON COARSE FACETS: test9's top rim blend (15 triangles, edges 3.4 mm) took
+                # a patch through its vertices 0.061 mm off its facets, past 0.059 - the chords of a 10 mm round hold
+                # 0.05 of that - and stayed eight flats, single triangles. Up to 1.5 x what the chords hold, within 2.5
+                # caps; test9's fine faces (edges 0.15 mm, chords 2e-3) whose patches stood 0.07-0.1 off are still out.
+                if worst > cap:
+                    free = [F for (pr, F), R in zip(pieces, Rs) if R.prim.kind == FREE]
+                    if free:
+                        cap = min(2.5 * cap, max(cap, 1.5 * max(_chord_sag(topo, F) for F in free)))
             if worst > cap:
-                free = [F for (pr, F), R in zip(pieces, Rs) if R.prim.kind == FREE]
-                if free:
-                    cap = min(2.5 * cap, max(cap, 1.5 * max(_chord_sag(topo, F) for F in free)))
-        if worst > cap:
-            h.result = f"its {h.kind} stands {worst:.2g} mm off the facets, past {cap:.2g} mm: better tessellated than deformed"
+                return [], [], f"its {h.kind} stands {worst:.2g} mm off the facets, past {cap:.2g} mm: better tessellated than deformed"
+            return pieces, Rs, ""
+
+        pieces, Rs, why = held()
+        if why and h.kind == "freeform" and h.max_dev is not None and allow_free:
+            # ⚠️ WHAT NO SHEET HOLDS WHOLE, IN PIECES - WHERE THAT BEATS THE SEEDS. test18's leg: 6 patches for 28
+            # faces. But one seed region had 77% of test15's 1,424 mm2 group, and in patches the exact tori and arcs
+            # round it were lost; and test17's rails came to 13 patches where the seeds made 8 faces.
+            Gs, area = set(G), sum(topo.areas[i] for i in G)
+            inside = [sum(topo.areas[i] for i in R.faces if i in Gs) for R in regions]
+            lead = max(inside, default=0.0)
+            seeds = sum(x > 0.5 * sum(topo.areas[i] for i in R.faces) for x, R in zip(inside, regions))
+            for cut in (lambda: _hint_halves(topo, G, min_faces, azim=True), lambda: _hint_bends(topo, G)) if lead < HINT_SEED_SHARE * area else ():
+                parts = cut()
+                again = held(parts) if len(parts) > 1 else ([], [], "no cut")
+                if again[0] and len(again[0]) >= seeds:
+                    again = [], [], f"{len(again[0])} pieces for the seeds' {seeds} regions"
+                if again[0]:
+                    pieces, Rs, why = again
+                    break
+                Log.debug(f"{tag}: cut in {[len(F) for F in parts]}: {again[2]}")
+        if why:
+            h.result = why
             Log.warn(f"{tag}: {h.result} - left to the automatic segmentation")
             continue
         # ⚠️ ...BUT ONLY AS DEEP AS THE MESH'S CHORDS SAG ELSEWHERE (Engine.facet_cap, what an automatic region gets).
@@ -22507,6 +24392,318 @@ def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float
     return forced + out
 
 
+# =============================================================================
+# 11ter. KNOWN FACES (--contours, an STL whose triangles are in the exporter's order)
+# =============================================================================
+#
+# ⚠️ THE SEGMENTATION GUESSES WHAT THE FILE SAYS. Autodesk's exporter writes the triangles CAD face by CAD face, in a
+# walk that can be replayed (tools/stl_order.py): the faces are known, 95-100% of them whole, before anything is
+# fitted. They used to serve as hints for a second conversion, only where the first had cut one of them in many pieces
+# - and the first had merged tangent faces, taken rows from the neighbours, left strips: of test19's 1,385 CAD faces
+# 735 came out whole, 885 of test20's 1,081. Now they are the regions: Phase A merges nothing across the border of two
+# of them, Phase K converts each as the one face it is, on the surface its vertices lie on, and the segmentation is
+# left with what the engine refused, one known face at a time (test19: 1,303, test20: 1,024; test12 1,075 -> 1,289 of
+# 1,328, in half the time).
+
+KNOWN = False  # HINTS are the CAD's faces, all of them, one each (see known_faces)
+KNOWN_NEAR = 5e-3  # mm: the vertices of a face on a plane, cylinder, cone, sphere or torus (its edges are toleranced), or 4 MESH_ERR
+KNOWN_FEW = 8  # a face of so few vertices takes any quadric holding them within twice the tolerance: they can't tell which
+
+
+def known_faces(topo, lab: np.ndarray, rows: Optional[np.ndarray], given: Sequence["Hint"] = ()) -> List["Hint"]:
+    """
+    One Hint per face of the CAD: lab, a face number per facet of the input (tools/contours.py, file_faces), rows, what
+    each lies on (stl_order.surfaces). given: hand fixes - the facets the user picked are one face more, of the type
+    chosen, whatever the file says; one refused by an earlier try (see _FixRefused) takes none.
+    """
+    from scipy.spatial import cKDTree
+
+    n = topo.nF
+    C = np.array([topo.cents[i] for i in range(n)])
+    A = np.array([topo.areas[i] for i in range(n)])
+    lab = np.asarray(lab).astype(np.int64).copy()
+    first = int(lab.max()) + 1
+    given = [copy.copy(h) for h in given]  # (the conversion may be done again without the known faces)
+    for h in given:
+        h.known, h.areas, h.tris = True, np.zeros(0), np.zeros((0, 3, 3))
+    out: List[Hint] = list(given)
+    for k, h in enumerate(given):
+        if h.result and not h.done:
+            h.points = np.zeros((0, 3))
+            continue
+        h.done, h.result = False, ""
+        d, j = cKDTree(C).query(h.points)
+        lab[j[d < 1e-6 * max(float(np.ptp(C, axis=0).max()), 1.0)]] = first + k
+        h.points = np.zeros((0, 3))  # (until its triangles come below: none if a later pick has them all)
+    order = np.argsort(lab, kind="stable")
+    for ts in np.split(order, np.flatnonzero(np.diff(lab[order])) + 1):
+        l = int(lab[ts[0]])
+        V = np.array([topo.verts[i][:3] for i in ts.tolist()])
+        back = np.einsum("ij,ij->i", np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0]), np.array([topo.norms[i] for i in ts.tolist()])) < 0.0
+        V[back] = V[back][:, ::-1]
+        if l >= first:
+            h = given[l - first]
+            h.points, h.areas, h.tris = C[ts], A[ts], V
+        else:
+            out.append(Hint("auto", C[ts], areas=A[ts], max_dev=2.0, known=True, tris=V, row=None if rows is None else rows[l]))
+    return out
+
+
+class _FixRefused(Exception):
+    """a hand fix over faces the file tells was refused (no surface holds it, or the engine didn't build it): the conversion
+    starts again without it, its triangles the file's faces again. Left to the segmentation, three old ones of test15's
+    made 608 faces of its 88"""
+
+
+def known_owner(faces, verts, normals, areas) -> np.ndarray:
+    """per planar face of a shape made of the input's facets, the known face it is part of (its index in HINTS); -1"""
+    from scipy.spatial import cKDTree
+
+    out = np.full(len(faces), -1)
+    pl = [i for i in range(len(faces)) if normals[i] is not None and len(verts[i]) >= 3]
+    if not pl:
+        return out
+    pts = np.vstack([h.points for h in HINTS])
+    gid = np.repeat(np.arange(len(HINTS)), [len(h.points) for h in HINTS])
+    diag = float(np.linalg.norm(np.ptp(pts, axis=0)))
+    cents = np.array([np.asarray(verts[i]).mean(axis=0) for i in pl])
+    d, j = cKDTree(pts).query(cents)
+    one = np.array([len(verts[i]) == 3 for i in pl]) & (d < 1e-9 * diag)  # (a triangle of the input as it was)
+    out[np.array(pl)[one]] = gid[j[one]]
+    sel = [i for i, x in zip(pl, one) if not x]
+    if sel:
+        c = cents[~one]
+        rad = np.array([float(np.linalg.norm(np.asarray(verts[i]) - q, axis=1).max()) for i, q in zip(sel, c)])
+        own = _hint_owner(len(sel), lambda q: [np.asarray(verts[sel[q]])] if len(verts[sel[q]]) == 3 else _poly_rings(faces[sel[q]]), c, rad,
+                          [normals[i] for i in sel], 2e-5 * diag, np.array([areas[i] for i in sel]))
+        for q, g in own.items():
+            out[sel[q]] = g
+    return out
+
+
+def _topo_owner(topo) -> np.ndarray:
+    # (pverts, the polygons as they are: in verts a vertex on a chord is the chord's far end - see Topo._chord_verts - and
+    # a triangle of test0 so stretched over the plane beside it went to that)
+    n = topo.nF
+    return known_owner(topo.faces, [topo.pverts[i] for i in range(n)], [topo.norms[i] if topo.planar[i] else None for i in range(n)], topo.areas)
+
+
+def _known_prim(row: np.ndarray, P: np.ndarray) -> Optional[Prim]:
+    """the plane, cylinder, cone, sphere or torus of a row of stl_order.surfaces, set again on the vertices P it holds
+    to the file's precision (the others are on an edge the CAD approximated)"""
+    k = int(row[0])
+    if k < 0:
+        return None
+    a, r = row[1:4].copy(), row[4:9]
+    if k == 0:
+        p = Prim(PLANE, a * r[0], a)
+    elif k == 2:
+        p = Prim(SPHERE, a, None, float(r[0]))
+    elif k == 1:
+        p = Prim(AXIAL, r[0:3].copy(), a, float(r[3]), float(r[4]))
+    else:
+        p = Prim(TORUS, r[0:3].copy(), a, float(r[3]), 0.0, float(r[4]))
+    eps = max(coord_eps(float(np.abs(P).max())), MESH_ERR)
+    near = max(KNOWN_NEAR, 4.0 * eps)
+    on = P[np.abs(p.dist(P)) <= 3.0 * eps]
+    if len(on) < 4:
+        on = P
+    if k == 0:
+        q = fit_plane(on)
+        return q if q is not None and _worst(q, on) <= max(_worst(p, on), eps) else p
+    if k == 1:
+        # ⚠️ A CYLINDER WHOSE RIMS THE CAD APPROXIMATED READS AS A CONE, its taper their noise (test12: 112 of them), and
+        # its radius a hundredth off (test0's r 3 read 3.016): the cylinder wherever it holds the vertices about as
+        # well, then the round radius that does.
+        t = (P - p.center) @ p.axis
+        m = 0.5 * float(t.max() + t.min())
+        r = float(p.r0 + p.slope * m)
+        c = lm_refine(Prim(AXIAL, p.center + m * p.axis, p.axis, r, 0.0), P, stall=True) if r > 0.0 else None
+        if c is not None and _worst(c, P) <= min(near, max(1.7 * _worst(p, P), 3.0 * eps)):
+            w = _worst(c, P)
+            for g in (1.0, 0.5, 0.25, 0.1, 0.05) if w > 3.0 * eps else ():
+                r = g * round(c.r0 / g)
+                if not (0.0 < abs(r - c.r0) <= 0.02 * c.r0 and r > 0.0):
+                    continue
+                q = lm_refine(c, P, fix_r=r, stall=True)
+                if q is None:
+                    continue
+                if _worst(q, P) <= 1.25 * w:
+                    return q
+                # (or the one most vertices are on to the file's precision, the rest within an edge's tolerance)
+                for _ in range(8):
+                    d = np.abs(q.dist(P))
+                    q = lm_refine(q, P[d <= max(float(np.quantile(d, 0.6)), eps)], fix_r=r, stall=True) or q
+                d = np.abs(q.dist(P))
+                if int((d <= 3.0 * eps).sum()) >= max(7, 0.4 * len(P)) and float(d.max()) <= near:
+                    return q
+            return c
+    try:
+        q = lm_refine(p, on, stall=True)
+    except Exception:
+        q = None
+    return q if q is not None and _worst(q, on) <= max(_worst(p, on), eps) else p
+
+
+def _known_chains(g: int, P: np.ndarray, T: np.ndarray, across, prims: Dict[int, Prim], turn: float = 25.0) -> list:
+    """the border of known face g (its points P, triangles T) as _rim_points wants it: cut where the neighbour changes
+    (across: of the side a -> b of g, the face beyond) and at corners"""
+    out = []
+    for L in _tri_loops(T) or []:
+        m = len(L)
+        Q = P[L]
+        nb = across(Q, np.roll(Q, -1, axis=0))
+        D = np.roll(Q, -1, axis=0) - Q
+        D = D / np.maximum(np.linalg.norm(D, axis=1), 1e-300)[:, None]
+        cut = [k for k in range(m) if nb[k] != nb[k - 1] or float(D[k] @ D[k - 1]) < math.cos(math.radians(turn))]
+        if not cut:
+            out.append((L + [L[0]], True, prims.get(int(nb[0]))))
+        for i, k in enumerate(cut):
+            e = cut[(i + 1) % len(cut)]
+            e = e if e > k else e + m
+            out.append(([L[j % m] for j in range(k, e + 1)], False, prims.get(int(nb[k]))))
+    return out
+
+
+def _sheet_task(h: "Hint", topo, G: List[int], tol_fit: float, chains=None) -> tuple:
+    """
+    What _worker_sheet wants for the known face h, now the facets G of topo; chains: (P, T) -> its border.
+    ⚠️ LOOKED AT ON ITS TRIANGLES. Phase A has merged the flat ones into polygons, and the mean of a crescent's vertices
+    is not on it: a face of test19 (3 mm2, a strip about a corner) was refused a sheet that passes 0.0003 from all of it.
+    """
+    P, k = np.unique(np.round(h.tris.reshape(-1, 3), 9), axis=0, return_inverse=True)
+    T = k.reshape(-1, 3)
+    T = T[(T[:, 0] != T[:, 1]) & (T[:, 1] != T[:, 2]) & (T[:, 2] != T[:, 0])]
+    ch = chains(P, T) if chains is not None else []
+    Q = P[T]
+    at = np.vstack([Q.mean(axis=1), *(0.5 * (Q[:, j] + Q[:, (j + 1) % 3]) for j in range(3))])
+    return (P, T, tol_fit, at, max(_hint_check_tol(tol_fit), 1.5 * _chord_sag(topo, G)), _rim_points(P, ch, tol_fit),
+            np.array([c[0] for c in ch if len(c[0]) == 2], int).reshape(-1, 2))
+
+
+def _sheet_cap(cap: float, sag: float) -> float:
+    """how far off its facets a known face's sheet can stand: cap, or what chords of their turn sag (_chord_sag) up to 2.5 of them"""
+    return max(cap, min(2.5 * cap, 1.5 * sag))
+
+
+def known_regions(topo, own: np.ndarray, tol_fit: float, max_edge_tol: float, eng, min_faces: int, allow_free: bool, threads: int, measure) -> List[Region]:
+    """
+    Phase K's regions: each known face still in two facets or more, whole, on the surface it lies on. In turn the exact
+    one its vertices tell (stl_order), the simplest quadric within twice the tolerance where the
+    vertices are few, one free-form sheet on its triangles (fit_sheet). What none holds is left to the segmentation. measure: called with the quadrics' regions,
+    before the sheets (the mesh's chord sag is read off them).
+    """
+    groups: Dict[int, List[int]] = defaultdict(list)
+    for i, g in enumerate(own.tolist()):
+        if g >= 0:
+            groups[g].append(i)
+    cap = 2.0 * max_edge_tol
+    out: List[Region] = []
+    loose = []
+
+    def region(g, pr, G):
+        R = describe_region(pr, topo, G)
+        # (the whole face is there: it goes round if its border does, however few the facets)
+        if pr.kind in (AXIAL, TORUS):
+            R.closed_u = _boundary_winds(pr, topo, G)
+            R.coverage = 1.0 if R.closed_u else min(R.coverage, 0.97)
+        R.forced, R.repeated, R.note = HINTS[g], True, "a face the file tells"
+        R.fobjs = [topo.faces[i] for i in G]
+        return R
+
+    refused = False
+    for g in sorted(groups):  # (the hand fixes come first: see known_faces)
+        h, G = HINTS[g], groups[g]
+        if refused and h.row is not None:
+            raise _FixRefused
+        if h.done or len(G) < 2:
+            continue
+        P = np.unique(np.round(h.tris.reshape(-1, 3), 9), axis=0)
+        if h.row is None:  # (a hand fix: the type is the user's)
+            got = [region(g, pr, F) for pr, F in fit_hint(h.kind, topo, G, tol_fit, min_faces, allow_free)]
+            worst = max((R.max_res for R in got), default=math.inf)
+            if worst <= HINT_MAX_DEV * max_edge_tol:
+                out += got
+            else:
+                h.result = f"no {h.kind} fits its {len(G)} facets" if not got else (
+                    f"its {h.kind} stands {worst:.2g} mm off the facets, past {HINT_MAX_DEV * max_edge_tol:.2g} mm")
+                refused = True
+            continue
+        pr = _known_prim(h.row, P)
+        if pr is not None and _worst(pr, P) > max(KNOWN_NEAR, 4.0 * MESH_ERR):
+            pr = None
+        if pr is None and h.row[9] <= KNOWN_FEW:
+            pr = fit_hint_quadric("auto", topo.verts, topo.norms, topo.areas, G, tol_fit)
+        if pr is None:
+            loose.append((g, G))
+            continue
+        pr.rms = float(np.sqrt(np.mean(pr.dist(P) ** 2)))
+        R = region(g, pr, G)
+        # (a dome: all round the axis and closed on it, with one rim - a sheet lies over it, a torus has a pole there)
+        if pr.kind == TORUS and R.closed_u and not _is_ring(topo, G):
+            loose.append((g, G))
+            continue
+        out.append(R)
+    measure(out)
+    # (a surface through the vertices the facets aren't chords of is not theirs: no deeper than the mesh's chords elsewhere
+    # - see apply_hints - nor, past an edge's ceiling, than their own turn makes them: three facets of test14, all but
+    # flat, on a cylinder r 0.7 half a turn round, an edge 0.7 mm off)
+    keep = []
+    for R in out:
+        lim = math.inf
+        if R.prim.kind != PLANE and R.forced.row is not None:
+            c_ = eng.facet_cap(R)[0]
+            lim = HINT_FACET_SLACK * c_ if c_ is not None else math.inf
+            if R.sag > cap:
+                lim = min(lim, max(cap, 1.5 * _chord_sag(topo, R.faces)))
+        if R.sag > lim:
+            Log.debug(f"  {R.label()}: its facets sag {R.sag:.1e}, chords of it would {lim:.1e} at most: not its surface")
+            loose.append((HINTS.index(R.forced), list(R.faces)))
+        else:
+            keep.append(R)
+    out = keep
+    if loose and allow_free:
+        loose.sort(key=lambda x: -len(HINTS[x[0]].tris))
+        # (each side of every triangle, by its two ends, and the known face it is of)
+        V = np.vstack([h.tris for h in HINTS])
+        ids = np.unique(np.round(V.reshape(-1, 3), 9), axis=0, return_inverse=True)
+        pts, k = ids[0], np.asarray(ids[1]).reshape(-1, 3)
+        gid = np.repeat(np.arange(len(HINTS)), [len(h.tris) for h in HINTS])
+        key = np.concatenate([k[:, j] * len(pts) + k[:, (j + 1) % 3] for j in range(3)])
+        order = np.argsort(key, kind="stable")
+        key, side = key[order], np.tile(gid, 3)[order]
+        at = {q: i for i, q in enumerate(map(tuple, pts.tolist()))}
+
+        def across(A, B):
+            a, b = (np.array([at[q] for q in map(tuple, np.round(X, 9).tolist())]) for X in (A, B))
+            want = b * len(pts) + a
+            j = np.minimum(np.searchsorted(key, want), len(key) - 1)
+            return np.where(key[j] == want, side[j], -1)
+
+        prims = {HINTS.index(R.forced): R.prim for R in out}
+        for g in range(len(HINTS)):  # (the flat faces that are one facet already)
+            row = HINTS[g].row
+            if g not in prims and row is not None and row[0] == 0:
+                prims[g] = Prim(PLANE, row[1:4] * row[4], row[1:4].copy())
+        tasks = [_sheet_task(HINTS[g], topo, G, tol_fit, lambda P, T, g=g: _known_chains(g, P, T, across, prims)) for g, G in loose]
+        pool = _seed_pool(threads) if len(tasks) > 1 else None
+        for (g, G), task, pr in zip(loose, tasks, map(_worker_sheet, tasks) if pool is None else pool.map(_worker_sheet, tasks)):
+            R = region(g, pr, G) if pr is not None else None
+            if R is not None:
+                R.sag = float(np.abs(pr.dist(task[3])).max())
+            worst = max(R.max_res, R.sag) if R is not None else math.inf
+            if worst > _sheet_cap(cap, _chord_sag(topo, G)):
+                pr = fit_hint_quadric("auto", topo.verts, topo.norms, topo.areas, G, tol_fit)
+                R = region(g, pr, G) if pr is not None else None
+                if R is not None and R.sag <= cap:
+                    out.append(R)
+                    continue
+                Log.debug(f"  known face {g + 1}: no surface holds its {len(G)} facets" + ("" if R is None else f" ({worst:.1e} mm)"))
+                continue
+            out.append(R)
+    return out
+
+
 def run_phase(
     shape,
     which: str,
@@ -22520,9 +24717,9 @@ def run_phase(
     validate: bool = False,
     threads: int = 1,
 ) -> PhaseResult:
-    """which = 'B' (holes only) or 'C' (all curved features)."""
-    is_b = which == "B"
-    Log.banner("PHASE B — circular holes" if is_b else "PHASE C — fillets, chamfers, countersinks, spheres, bosses")
+    """which = 'B' (holes only), 'C' (all curved features) or 'K' (the known faces, each as it is: see known_regions)."""
+    is_b, is_k = which == "B", which == "K"
+    Log.banner("PHASE B — circular holes" if is_b else "PHASE K — the CAD's faces, as the file tells them" if is_k else "PHASE C — fillets, chamfers, countersinks, spheres, bosses")
     t_all = time.perf_counter()
     res = PhaseResult(shape=shape)
     res.faces_before = count_sub(shape, TopAbs_FACE)
@@ -22540,11 +24737,16 @@ def run_phase(
     tol_fit = tol if (tol and tol > 0) else auto_tol(diag)
     tol_grow = min(10.0 * tol_fit, 1e-3 * diag)
     if max_edge_tol is None or max_edge_tol <= 0:
-        max_edge_tol = max(20.0 * tol_fit, 2e-4 * diag)
+        max_edge_tol = edge_ceiling(tol_fit, diag)
     Log.info(f"Faces {topo.nF:,} · diagonal {diag:.1f} mm · vertex-surface tolerance {tol_fit:.1e} mm · edge tolerance ceiling {max_edge_tol:.1e} mm")
 
     t0 = time.perf_counter()
-    regions = segment_curved(
+    if KNOWN:  # (no region goes past the border of a known face: the facets beyond it aren't its neighbours)
+        own = _topo_owner(topo)
+        topo.adj = [{j for j in a if own[j] == own[i]} for i, a in enumerate(topo.adj)]
+        if is_k:  # (every vertex of a known face is on it, a chord's or not)
+            topo.verts = dict(topo.pverts)
+    regions = [] if is_k else segment_curved(
         topo, tol_fit, tol_grow, diag, min_faces=min_faces, allow_sphere=allow_sphere, allow_cone=allow_cone, allow_torus=allow_torus, allow_free=allow_free, only_cyl=is_b, threads=threads
     )
     for R in regions:
@@ -22563,7 +24765,7 @@ def run_phase(
         regions = [R for R in regions if R.closed_u and R.concave]
         Log.info(f"Candidate holes (cylinders closed 360 degrees, concave): {len(regions)}")
     Log.debug(f"Segmentation in {time.perf_counter() - t0:.2f}s")
-    if not regions:
+    if not regions and not is_k:
         Log.info("No region to convert.")
         res.shape = shape
         res.faces_after = res.faces_before
@@ -22582,18 +24784,31 @@ def run_phase(
     # own sag, for coarse meshes - but no exporter leaves a 0.13 mm chord
     # where its exact surfaces sag 0.045 at most: those facets aren't chords
     # of that sphere. Measured once, on the first curved phase's regions.
-    global MESH_SAG, MESH_TURN
-    if MESH_SAG is None:
-        MESH_SAG = _measure_mesh_sag(regions, tol_fit)
-        MESH_TURN = _measure_mesh_turn(regions, tol_fit)
-        if MESH_SAG is not None:
-            Log.info(f"Mesh chord sag (on its exact regions): {MESH_SAG:.1e} mm"
-                     + (f", {MESH_TURN[0]:.1e} per mm of radius up to r {MESH_TURN[1]:.1f}" if MESH_TURN is not None and MESH_TURN[0] is not None else ""))
-    eng.sag_cap = None if MESH_SAG is None else 2.0 * MESH_SAG + 2.0 * tol_fit
-    eng.sag_turn = MESH_TURN if MESH_SAG is not None else None
+
+    def measure(regions):
+        global MESH_SAG, MESH_TURN
+        if MESH_SAG is None:
+            # (the known faces lie on theirs: exact is as near as the vertices are. With none exact there is no measure,
+            # and a cone 0.35 mm off four facets of test10, cut to 0.001 mm, was let through)
+            err = 1.5 * MESH_ERR if is_k else 0.0
+            MESH_SAG = _measure_mesh_sag(regions, tol_fit, err)
+            MESH_TURN = _measure_mesh_turn(regions, tol_fit, err)
+            if MESH_SAG is not None:
+                Log.info(f"Mesh chord sag (on its exact regions): {MESH_SAG:.1e} mm"
+                         + (f", {MESH_TURN[0]:.1e} per mm of radius up to r {MESH_TURN[1]:.1f}" if MESH_TURN is not None and MESH_TURN[0] is not None else ""))
+        eng.sag_cap = None if MESH_SAG is None else 2.0 * MESH_SAG + 2.0 * tol_fit
+        eng.sag_turn = MESH_TURN if MESH_SAG is not None else None
+
     eng.min_faces_hint = min_faces
+    if is_k:
+        regions = known_regions(topo, own, tol_fit, max_edge_tol, eng, min_faces, allow_free, threads, measure)
+        kinds = Counter(R.prim.label().lower() for R in regions)
+        Log.info(f"{len(set(own[own >= 0].tolist()))} known faces · {len(regions)} in more facets than one, each on its surface: "
+                 + ", ".join(f"{n} {k}" for k, n in kinds.most_common()) + f"   [{time.perf_counter() - t0:.1f}s]")
+    else:
+        measure(regions)
     # (the hand fixes: regions of their own, converted first - see apply_hints)
-    if HINTS and not is_b:
+    if HINTS and not is_b and not KNOWN:
         regions = apply_hints(regions, topo, tol_fit, max_edge_tol, min_faces, allow_free, eng=eng)
     # order: large regions first (more analytic boundary for the following ones)
     order = sorted(range(len(regions)), key=lambda k: (getattr(regions[k], "forced", None) is None, -sum(topo.areas[i] for i in regions[k].faces)))
@@ -22733,6 +24948,26 @@ def run_phase(
             backs.append(Q)
             if Q.fallback and Q.status.startswith("rejected"):
                 todo.append(Q)
+    # (a known face refused - on its quadric, a side of it too far off: eleven facets of test18 on a cone, three of
+    # test20's, so few vertices can't tell which; on a sheet held at its border's curves, two of them crossing at a corner
+    # 0.01 mm wide - as one sheet held at its vertices alone)
+    for R in list(regions) if is_k and allow_free else ():
+        if not R.status.startswith("rejected") or R.forced.row is None:
+            continue
+        tp_ = eng.topo
+        G = [tp_.face_index(f) for f in R.fobjs]
+        pr = _worker_sheet(_sheet_task(R.forced, tp_, G, tol_fit)) if G and min(G) >= 0 else None
+        if pr is None:
+            continue
+        Q = describe_region(pr, tp_, G)
+        Q.sag = float(np.abs(pr.dist(R.forced.tris.mean(axis=1))).max())
+        if Q.sag > _sheet_cap(2.0 * max_edge_tol, _chord_sag(tp_, G)):  # (four long facets of test10, 0.1 mm off)
+            Log.debug(f"  {R.label()}: a sheet by its vertices alone would stand {Q.sag:.1e} off its facets: they stay")
+            continue
+        Q.forced, Q.repeated, Q.note, Q.fobjs = R.forced, True, "one sheet, by its vertices alone", [tp_.faces[i] for i in G]
+        if eng.convert(Q, strict_hole=False)[0]:
+            R.superseded = True
+            split_parts.append(Q)
     regions = regions + backs + split_parts
     # (one line per hand fix: a ring cut in two is one fix, built if all its pieces are)
     by_hint: Dict[int, List[Region]] = defaultdict(list)
@@ -22743,6 +24978,9 @@ def run_phase(
         h = HINTS[g]
         tag = f"Hand fix {g + 1} ({h.kind}{', ' + h.label if h.label else ''})"
         bad = [R for R in Rs if R.status != "OK"]
+        if h.row is not None:  # (a face of the file, not a hand fix)
+            h.done = not bad
+            continue
         if not bad:
             h.done = True
             kinds = "/".join(sorted({R.prim.label().lower() for R in Rs}))
@@ -22752,6 +24990,8 @@ def run_phase(
         else:
             h.result = bad[0].status if len(Rs) == 1 else f"{len(Rs) - len(bad)} of {len(Rs)} pieces built - {bad[0].status}"
             Log.warn(f"{tag}: {h.result}" + (" - what the segmentation made of it converted instead" if any(R.fallback for R in bad) else ""))
+            if is_k:
+                raise _FixRefused
 
     res.shape = eng.shape
     # ⚠️ EVERY REPLACEMENT IS CHECKED, THE SUM ISN'T ALWAYS. On test12 four
@@ -22873,10 +25113,15 @@ def write_report(path: str, src: str, before, after_a, results: List[PhaseResult
 
 
 def default_threads() -> int:
-    """Two cores left free for the system, never more than 22: beyond that
-    nothing more is gained because there are only a few dozen seeds to try."""
-    n = os.cpu_count() or 2
-    return max(1, min(22, n - 2))
+    """
+    Eight, two cores left free for the system.
+    ⚠️ MORE IS SLOWER. Alone on a 24-core machine test17 took 466 s with 22
+    processes, 448 with 12 and 399 with 8 (9.9, 6.1 and 4.5 GB in all), test18
+    145 and 141, 135 with 6; the parts that take a minute don't tell 6 from
+    22. Every one more takes memory and memory bandwidth, and there is no more
+    for it to do.
+    """
+    return max(1, min(8, (os.cpu_count() or 2) - 2))
 
 
 # ⚠️ THE DEFAULT SEQUENCE IS MEASURED, NOT GUESSED (13 test parts, four with
@@ -22886,9 +25131,12 @@ def default_threads() -> int:
 #    reproduced one to one, test6 one face more) for 10-30% more time;
 #  - the re-merge at 0.005 mm leaves the part as close to the mesh as the
 #    tight default and merges far more (test6 200 -> 99, test9 1757 -> 1116);
-#  - a SECOND Phase C after it: the merged planes give the curved regions
-#    their true boundaries (test2 96 -> 82, test6 98 -> 89, test9 1116 ->
-#    1100, test11 577 -> 572), at the same distance; a third finds nothing;
+#  - a SECOND Phase C after it was worth it with the phases alone: the merged
+#    planes give the curved regions their true boundaries (test2 96 -> 82,
+#    test6 98 -> 89). With the CAD's faces (--contours) it changed three parts
+#    of 25, test19 (2066 -> 1822 faces), test17 (185 -> 183) and a synthetic
+#    one (10 -> 9), the only ones where the first had refused regions: it is
+#    run only then (SECOND_C), for 6% more time on the lot instead of 20%;
 #  - a wide FIRST Phase A (0.005) flattens fillets into planes before Phase C
 #    sees them (test13 58 -> 1770 faces); no final A leaves the planes split
 #    by the replacements (test9 1813).
@@ -22903,7 +25151,8 @@ def default_threads() -> int:
 #    faces and worst distances with 107 faces fewer, but 0.7% further on
 #    average - the cleaner option, not the more faithful; 0.02 moves three
 #    parts away (test10 0.0025 -> 0.0138 mm).
-DEFAULT_SEQUENCE = (("A", None), ("C", None), ("A", 0.005), ("C", None), ("A", 0.005))
+DEFAULT_SEQUENCE = (("A", None), ("C", None), ("A", 0.005))
+SECOND_C = (("C", None), ("A", 0.005))  # what the default sequence goes on with when its C refused regions
 
 
 class _PhaseArg(argparse.Action):
@@ -22943,15 +25192,16 @@ def parse_args(argv=None):
             "closed, faces valid, consistent orientation, area and volume consistent\n"
             "with the mesh): if a check fails it's rolled back and that piece stays\n"
             "tessellated. The output is always consistent with the input, at worst\n"
-            "it's less clean. Without -a/-b/-c the sequence is A C A(0.005) C A(0.005)."
+            "it's less clean. Without -a/-b/-c the sequence is A C A(0.005), and C A(0.005) "
+            "once more only if that C refused regions."
         ),
         epilog=(
             "examples\n"
-            "  python refit.py part.stl                  default sequence A C A(0.005) C A(0.005)\n"
+            "  python refit.py part.stl                  default sequence A C A(0.005), with the CAD's faces\n"
             "  python refit.py part.stl --report         the same, with a .txt report\n"
             "  python refit.py part.stl -a               only merging coplanar faces\n"
             "  python refit.py part.stl -a 0.01          same, merging up to 10 microns\n"
-            "  python refit.py part.stl -a -c -a 0.005   one Phase C only (faster)\n"
+            "  python refit.py part.stl --no-contours    the phases alone, without the CAD's faces\n"
             "  python refit.py part.stl -a -b -c -a 0.01 holes first, final merge at 10 microns\n"
             "  python refit.py part.stl -b -c -i 2       two B/C cycles before saving\n"
             "  python refit.py part.step -o out.step     STEP input\n"
@@ -22975,7 +25225,7 @@ def parse_args(argv=None):
     p.add_argument("-o", "--output", metavar="FILE", help="output STEP file (default: <name>.step, or <name>_phaseA.step with Phase A alone)")
     p.add_argument("--check", action="store_true", help="check the environment (OpenCascade, numpy, required functions) and exit")
 
-    g = p.add_argument_group("phases (none = A C A 0.005 C A 0.005)")
+    g = p.add_argument_group("phases (none = A C A 0.005, and C A 0.005 again only if that C refused regions)")
     g.add_argument(
         "-a",
         nargs="?",
@@ -23017,7 +25267,7 @@ def parse_args(argv=None):
         help="max distance between a mesh vertex and the surface for the "
         "primitive to be accepted (mm). It's the ONLY tolerance of phases "
         "B and C: all the others derive from it - region growth 10x (and "
-        "never beyond 1e-3 x diagonal), intersection curves 4x, "
+        "never beyond 1e-3 x diagonal), the curves on a region's border 2x, "
         "'is it the same surface as the neighbor?' 50x, edge-tolerance "
         "ceiling 20x (see --max-edge-tol). SMALLER = the part stays "
         "closer to the mesh and regions don't overrun past the CAD's "
@@ -23025,7 +25275,8 @@ def parse_args(argv=None):
         "LARGER = more faces recognized, but the region widens past the "
         "true edge and the part deforms. Does NOT touch Phase A, which "
         "has --lin-tol and the value after -a. Default: 1e-5 x diagonal, "
-        "minimum 2e-4 (on a part with a 150 mm diagonal: 1.5e-3)",
+        "minimum 2e-4 (on a part with a 150 mm diagonal: 1.5e-3), more on a "
+        "mesh with noise or with its coordinates cut to a few decimals",
     )
     g.add_argument(
         "--max-edge-tol",
@@ -23033,8 +25284,8 @@ def parse_args(argv=None):
         default=None,
         help="edge tolerance ceiling: a polygonal boundary left on an analytic "
         "face that deviates more than this makes the region get rejected "
-        "(mm). Default: 20 x --tol, and in any case at least 2e-4 x "
-        "diagonal",
+        "(mm). Default: 20 x --tol (5 x where the mesh's own error raised "
+        "it), and in any case at least 2e-4 x diagonal",
     )
     g.add_argument("--no-seams", action="store_true", help="don't smooth the zigzag seams between faces that meet smoothly (they stay polylines along the mesh's edges)")
     g.add_argument(
@@ -23079,9 +25330,11 @@ def parse_args(argv=None):
     )
     g.add_argument(
         "--contours",
-        action="store_true",
-        help="[C] convert, find with tools/contours.py the faces of the mesh the conversion cut into pieces, convert again "
-        "with them as hints (<out>.contours.json; the first kept as <out>_pass1.step) - in one process: the mesh read, "
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="[C] with the CAD's faces read off the mesh by tools/contours.py. An STL in Autodesk's order tells them: converted "
+        "once, each as the one face it is. Any other mesh: convert, find the faces the conversion cut into pieces, convert "
+        "again with them as hints (<out>.contours.json; the first kept as <out>_pass1.step) - in one process, the mesh read, "
         "the first Phase A and its segmentation made once",
     )
 
@@ -23142,6 +25395,8 @@ def main(argv=None) -> int:
     global MESH_INFO, TOL_FACTOR
     MESH_INFO, TOL_FACTOR = None, 1.0
     os.environ["REFIT_TOL_FACTOR"] = "1.0"
+    global MESH_ERR, UNIT, UNIT_AUTO
+    MESH_ERR, UNIT, UNIT_AUTO = 0.0, 1.0, True
     MESH_REPAIR = not args.no_mesh_repair
     MESH_CLOSE_HOLES = max(0, int(args.close_holes))
 
@@ -23202,6 +25457,12 @@ def main(argv=None) -> int:
     t_start = time.perf_counter()
 
     shape, before = read_input(args.input)
+    if UNIT != 1.0:  # (the lengths given are the file's)
+        HINTS = load_hints(args.hints) if HINTS else HINTS
+        for k in ("tol", "lin_tol", "max_edge_tol", "arc_tol"):
+            setattr(args, k, UNIT * getattr(args, k) if getattr(args, k) else None)
+        if getattr(args, "sequence", None):
+            seq = [(w, v if v is None or v <= 0 else UNIT * v) for w, v in seq]
     # the Phase B/C worker processes are started right away: they take
     # about a second to spin up, and they do it while the first phase runs
     if (not only_a) and args.threads > 1:
@@ -23211,8 +25472,12 @@ def main(argv=None) -> int:
     contours = bool(getattr(args, "contours", False)) and not only_a
     first_a: List = []
     mesh = shape if contours else None  # (the mesh as read, for contours.py: not read a second time)
-    shape, results, after_a = _convert_all(shape, args, seq, before, stem, only_a, first_a, keep=contours)
-    if contours:
+    known = _known_pass(shape, args, seq, before, stem, out_path) if contours else None
+    if known is None:
+        shape, results, after_a = _convert_all(shape, args, seq, before, stem, only_a, first_a, keep=contours)
+    if known is not None:
+        shape, results, after_a = known
+    elif contours:
         shape, results, after_a = _contours_pass(shape, results, after_a, args, seq, before, stem, out_path, first_a, mesh)
         if shape is None:
             return 1
@@ -23223,13 +25488,13 @@ def main(argv=None) -> int:
     st = shape_stats(shape)
     Log.ok(
         f"{before['faces']:,} input faces -> {st['faces']:,} output faces · "
-        f"free edges {count_free_edges(shape)} · max tolerance {max_tolerance(shape):.1e} mm "
+        f"free edges {count_free_edges(shape)} · max tolerance {max_tolerance(shape) / UNIT:.1e} mm "
         f"· {time.perf_counter() - t_start:.1f}s"
     )
     for name, r in results:
         Log.ok(f"Phase {name}: {r.n_ok}/{len(r.regions)} regions converted")
     # (one line per hand fix, the viewer reads them: "Hand fix N: ...")
-    for k, h in enumerate(HINTS or []):
+    for k, h in enumerate(h for h in HINTS or [] if h.row is None):
         (Log.ok if h.done else Log.warn)(f"Hand fix {k + 1} ({h.kind}): " + (h.result or "its triangles weren't found among the facets"))
     close_pool()
     return 0
@@ -23253,49 +25518,116 @@ def _save(shape, out_path: str, args, before, after_a, results):
     return _ri
 
 
+# the second conversion with contours.py's hints may have so many times the first one's faces: its hints are faces the
+# first one cut, so more of them means a hint spoiled its neighbours (test11, before its faces were read off the file:
+# two cones beside a cylinder refused, 105 facets left as they were, 357 -> 460 faces)
+CONTOURS_MORE = 1.1
+
+
+def _contours_module():
+    """tools/contours.py, telling the log what this process does (its own copy of this file - `refit`, not __main__ -
+    fresh globals, as in a process of its own)"""
+    tools = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import contours as ct
+
+    ct.R.Log.no_color, ct.R.Log.level = Log.no_color, Log.level
+    ct.R.UNIT, ct.R.UNIT_AUTO, ct.R.MESH_ERR = UNIT, UNIT_AUTO, MESH_ERR
+    return ct
+
+
+def _save_hints(out_path, groups, **more) -> str:
+    """<out>.contours.json, written after the output: the hints in it, an earlier run's gone. The viewer tells by it that
+    the output was made with contours"""
+    import json
+
+    hf = os.path.splitext(out_path)[0] + ".contours.json"
+    with open(hf, "w", encoding="utf-8") as fh:
+        json.dump({"refit_hints": 1, "groups": groups, **more}, fh)
+    return hf
+
+
+def _known_pass(shape, args, seq, before, stem, out_path):
+    """
+    --contours on an STL whose triangles tell the CAD's faces (tools/stl_order.py): one conversion, each of them one
+    face from the start (see known_faces), saved. None when they don't tell them, or when the part isn't valid once
+    written: then the faces are looked for in the geometry (_contours_pass).
+    """
+    global HINTS, KNOWN, MESH_SAG, MESH_TURN
+    t0 = time.perf_counter()
+    KNOWN = False
+    try:
+        ct = _contours_module()
+        topo = Topo(shape)
+        got = ct.file_faces(ct.Mesh(topo), args.input, surfaces=True)
+    except (Exception, SystemExit) as ex:
+        Log.warn(f"contours.py failed ({type(ex).__name__}: {ex}): the faces are looked for in the geometry")
+        return None
+    if got is None:
+        return None
+    given = HINTS
+    HINTS, KNOWN = known_faces(topo, got[0], got[1], given or []), True
+    Log.info(f"The order of the file's triangles tells the CAD's faces: {sum(len(h.points) > 0 for h in HINTS):,}   [{time.perf_counter() - t0:.1f}s]")
+    k = next((i for i, (w, _) in enumerate(seq) if w != "A"), len(seq))
+    while True:
+        try:
+            part, results, after_a = _convert_all(copy_shape(shape), args, seq[:k] + [("K", None)] + seq[k:], before, stem, False, [], arcs=False)
+            break
+        except _FixRefused:  # (one less at every turn)
+            fixes = [h for h in HINTS if h.row is None]
+            n = sum(bool(h.result) and not h.done for h in fixes)
+            Log.warn(f"{n} of the {len(fixes)} hand fixes refused: their triangles are the file's faces again, the conversion starts over")
+            HINTS, MESH_SAG, MESH_TURN = known_faces(topo, got[0], got[1], fixes), None, None
+        except Exception as ex:  # (the mesh can still be converted the other way)
+            Log.warn(f"The conversion with them failed ({type(ex).__name__}: {ex}): the faces are looked for in the geometry")
+            HINTS, KNOWN, MESH_SAG, MESH_TURN = given, False, None, None
+            return None
+    out = _arcs_saved(part, args, out_path, before, after_a, results)
+    if out is not None:
+        _save_hints(out_path, [])
+        return out, results, after_a
+    Log.warn("Not valid once written: converted again, its faces looked for in the geometry")
+    HINTS, KNOWN, MESH_SAG, MESH_TURN = given, False, None, None
+    return None
+
+
 def _contours_pass(shape, results, after_a, args, seq, before, stem, out_path, first_a, mesh=None):
     """
-    --contours: the conversion saved, tools/contours.py's hints for the faces it cut (Contours.hints, on the STEP as
-    read back), the conversion again with them - from the first Phase A kept in memory, whose segmentation the cache
-    hands back. What tools/refit_contours.py did with two refit.py processes, the same files: <out>.contours.json
-    (the --hints groups first; "pass2" = the output's size and mtime once made), <out>_pass1.step. Nothing to hint, or
-    contours.py failing: the first conversion stays. None on a failure of the second. mesh: the input as read (its
-    facets, untouched by the phases), read again from the file if missing or not as many faces as the file had.
+    --contours by the geometry: the conversion saved, tools/contours.py's hints for the faces it cut (Contours.hints, on
+    the STEP as read back), the conversion again with them - from the first Phase A kept in memory, whose segmentation
+    the cache hands back. What tools/refit_contours.py did with two refit.py processes, the same files:
+    <out>.contours.json (the --hints groups first; "pass2" = the output's size and mtime once made), <out>_pass1.step.
+
+    A second conversion not valid once written (the first one being so), or with many more faces (CONTOURS_MORE), isn't
+    kept; nor is anything changed with nothing to hint or contours.py failing. None on a failure of the second. mesh:
+    the input as read (its facets, untouched by the phases), read again from the file if missing or not as many faces as
+    the file had.
     """
     import json
     import shutil
 
     global HINTS, MESH_SAG, MESH_TURN
-    _save(shape, out_path, args, before, after_a, results)
-    base = os.path.splitext(out_path)[0]
-    p1, hf = base + "_pass1.step", base + ".contours.json"
+    first = shape, results, after_a
+    n1, valid1 = count_sub(shape, TopAbs_FACE), is_valid(_save(shape, out_path, args, before, after_a, results))
+    p1 = os.path.splitext(out_path)[0] + "_pass1.step"
     Log.banner("Contours · the faces the conversion cut")
-    tools = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools")
     try:
-        if tools not in sys.path:
-            sys.path.insert(0, tools)
-        import contours as _ct
-
-        _ct.R.Log.no_color, _ct.R.Log.level = Log.no_color, Log.level
-        # (its own copy of this file - `refit`, not __main__ - fresh globals, as in a process of its own)
-        if mesh is None or count_sub(mesh, TopAbs_FACE) != before["faces"]:
-            cn = _ct.Contours.from_file(args.input)
-        else:
-            cn = _ct.Contours(_ct.R.Topo(mesh))
-        hs = cn.hints(_ct.R.read_input(out_path)[0])
+        ct = _contours_module()
+        same = mesh is not None and count_sub(mesh, TopAbs_FACE) == before["faces"]
+        hs = ct.Contours(ct.R.Topo(mesh if same else ct.R.read_input(args.input)[0])).hints(ct.R.read_input(out_path)[0])
+        hs = _hint_units(hs, 1.0 / UNIT)
     except (Exception, SystemExit) as ex:  # (the first conversion is saved: a failure here costs only the second; read_input exits)
         Log.warn(f"contours.py failed ({type(ex).__name__}: {ex}): the conversion stays")
-        return shape, results, after_a
-    if not hs:
-        Log.info("None: the conversion stays")
-        return shape, results, after_a
-    groups = []
+        return first
+    given = []
     if args.hints:
         with open(args.hints, encoding="utf-8") as fh:
-            groups = json.load(fh).get("groups", [])
-    doc = {"refit_hints": 1, "groups": groups + hs}
-    with open(hf, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh)
+            given = json.load(fh).get("groups", [])
+    hf = _save_hints(out_path, given + hs)
+    if not hs:
+        Log.info("None: the conversion stays")
+        return first
     kinds: Dict[str, int] = defaultdict(int)
     for h in hs:
         kinds[h["type"]] += 1
@@ -23308,19 +25640,102 @@ def _contours_pass(shape, results, after_a, args, seq, before, stem, out_path, f
     MESH_SAG, MESH_TURN = None, None
     Log.banner("Conversion with them")
     shape, results, after_a = _convert_all(None, args, seq, before, stem, False, first_a, keep=False)
-    _save(shape, out_path, args, before, after_a, results)
-    st = os.stat(out_path)
-    doc["pass2"] = [st.st_size, st.st_mtime_ns]
-    with open(hf, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh)
-    return shape, results, after_a
+    if shape is None:
+        return shape, results, after_a
+    n2 = count_sub(shape, TopAbs_FACE)
+    if n2 > CONTOURS_MORE * n1:
+        Log.warn(f"{n2} faces with the hints, {n1} without: the first conversion stays")
+    elif is_valid(_save(shape, out_path, args, before, after_a, results)) or not valid1:
+        st = os.stat(out_path)
+        _save_hints(out_path, given + hs, pass2=[st.st_size, st.st_mtime_ns])
+        return shape, results, after_a
+    else:
+        Log.warn("Not valid once written with the hints: the first conversion stays")
+    _save(first[0], out_path, args, before, first[2], first[1])  # (over the second one's, the report too)
+    _save_hints(out_path, given)
+    return first
 
 
-def _convert_all(shape, args, seq, before, stem, only_a, first_a: List, keep: bool = False):
+def _unfold_slivers(part, args, tol: float):
+    """the curved slivers of the part that a file of it, written and read back before the arcs, breaks: flat again (see
+    _flat_slivers). Nothing is written for a part with none"""
+    if not any(face_surface_type(td_Face(f)) != GeomAbs_Plane and _thinner(td_Face(f), tol) for f in explore(part, TopAbs_FACE)):
+        return part
+    import tempfile
+
+    lvl, Log.level = Log.level, 100
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            write_step(part, os.path.join(d, "part.step"), src=args.input)
+            back = read_step(os.path.join(d, "part.step"))[0]
+    except (Exception, SystemExit):  # (read_step exits on a bad file: the arcs' turns will tell)
+        return part
+    finally:
+        Log.level = lvl
+    broken = [face_vertices(td_Face(f)) for f in explore(back, TopAbs_FACE)
+              if face_surface_type(td_Face(f)) != GeomAbs_Plane and check_detail(td_Face(f))]
+    part, n = _flat_slivers(part, broken, tol)
+    if n:
+        Log.info(f"{n} sliver{'s' if n != 1 else ''} thinner than the tolerance, broken once written: flat triangles again")
+    return part
+
+
+def _arcs_saved(part, args, out_path, before, after_a, results):
+    """
+    The arcs on the part, and the file: the shape written, None if it can't be valid once read back.
+    ⚠️ WHAT THE FILE BREAKS ARE SLIVERS, AND ARCS ON THEM. Valid in memory, a few faces of test19 under 0.001 mm2 came
+    back from the STEP crossing themselves; for them the whole part was converted again the other way: 36 minutes, 536
+    CAD faces whole where the file thrown away had 1,312. The slivers go back to flat triangles, and the arcs are made
+    again without those on the border of a face that came back broken.
+    ⚠️ NEVER THE SAME TURN TWICE: with neither to do nothing changes, and test19 did it twice more, three minutes each.
+    And slivers alone are no reason to lose the rest: the file is kept with them.
+    """
+    from scipy.spatial import cKDTree
+
+    tol = _fit_tol(part, args)
+    part = _unfold_slivers(part, args, tol)
+    bad: List[np.ndarray] = []
+    for turn in range(4):
+        out = _arcs(copy_shape(part), args, bad) if not args.no_arcs else part
+        back = _save(out, out_path, args, before, after_a, results)
+        if is_valid(back):
+            return out
+        broken = [td_Face(f) for f in explore(back, TopAbs_FACE) if check_detail(td_Face(f))]
+        new = [face_vertices(f) for f in broken]
+        n = 0
+        if turn < 3 and new:
+            part, n = _flat_slivers(part, new, tol)
+            # (one whose border was already left alone gains nothing from it)
+            had = cKDTree(np.vstack(bad)) if bad else None
+            new = [V for V in new if had is None or (had.query(V)[0] < 1e-5).mean() < 0.8] if not args.no_arcs else []
+        if turn == 3 or not (n or new):
+            break
+        bad += new
+        Log.warn(f"{len(broken)} face{'s' if len(broken) != 1 else ''} not valid once written: "
+                 + (f"{n} sliver{'s' if n != 1 else ''} flat triangles again, " if n else "")
+                 + ("the file made again" if args.no_arcs else "the arcs made again without those on the border"))
+    # (as they were in the part: the area of a broken face is no measure)
+    was = _came_back(out, [face_vertices(f) for f in broken], tol)
+    if was and all(f is not None and _thinner(f, tol) for f in was):
+        Log.warn(f"{len(was)} sliver{'s' if len(was) != 1 else ''} not valid once written ({sum(map(face_area, was)):.1g} mm2 in all): the file kept with "
+                 + ("them" if len(was) != 1 else "it"))
+        return out
+    # (what comes out the other way may be worse, and goes over it: this file stays beside)
+    if os.path.isfile(out_path):
+        import shutil
+
+        kept = os.path.splitext(out_path)[0] + "_known.step"
+        shutil.copyfile(out_path, kept)
+        Log.info(f"The conversion with the file's faces kept as {os.path.basename(kept)}")
+    return None
+
+
+def _convert_all(shape, args, seq, before, stem, only_a, first_a: List, keep: bool = False, arcs: bool = True):
     """
     The phases of `seq` (args.iterations times), the needles, the arcs. first_a: the first Phase A's
     (shape, before, after) - kept there when `keep` (a deep copy: the phases after it build on its faces), used
     instead of running it again when there (shape None). A sequence not opening with Phase A keeps the input instead.
+    arcs: False stops before them (see _arcs).
     """
     if keep and seq[0][0] != "A":
         first_a[:] = [None, copy_shape(shape)]
@@ -23331,7 +25746,8 @@ def _convert_all(shape, args, seq, before, stem, only_a, first_a: List, keep: bo
     n_a = 0
     for it in range(max(1, args.iterations)):
         tag = f" (cycle {it + 1})" if args.iterations > 1 else ""
-        for w, val in seq:
+        todo = list(seq)
+        for w, val in todo:  # (SECOND_C is added while it runs)
             if w == "A":
                 n_a += 1
                 lt = val if (val is not None and val > 0) else args.lin_tol
@@ -23356,7 +25772,7 @@ def _convert_all(shape, args, seq, before, stem, only_a, first_a: List, keep: bo
             else:
                 rc = run_phase(
                     shape,
-                    "C",
+                    w,
                     args.tol,
                     args.max_edge_tol,
                     args.min_faces,
@@ -23368,7 +25784,10 @@ def _convert_all(shape, args, seq, before, stem, only_a, first_a: List, keep: bo
                     threads=args.threads,
                 )
                 shape = rc.shape
-                results.append(("C" + tag, rc))
+                results.append((w + tag, rc))
+                if w == "C" and rc.n_fail and len(todo) == len(seq) and not getattr(args, "sequence", None):
+                    Log.info(f"{rc.n_fail} regions refused: Phase C once more, after the re-merge")
+                    todo += SECOND_C
     # a needle triangle left on a rim (see collapse_spikes) goes before the
     # arcs: the rail it interrupted is then one chain
     if not only_a:
@@ -23378,38 +25797,49 @@ def _convert_all(shape, args, seq, before, stem, only_a, first_a: List, keep: bo
     # (!) LAST STEP: polylines that are actually CAD arcs turn back into arcs.
     # This runs at the end because it needs the finished B-Rep: an edge becomes
     # a replaceable chain only once the faces on both its sides are in place.
-    if not (only_a or args.no_arcs):
-        Log.banner("Arcs · the polylines that used to be CAD curves")
-        _V = Topo(shape).vpos
-        _diag = float(np.linalg.norm(_V.max(axis=0) - _V.min(axis=0))) if len(_V) else 1.0
-        # ⚠️ TWICE THE FIT TOLERANCE (matrix of 28/11/2026, 18 meshes, -j 1):
-        # 2x turns +174 polylines into arcs (-98 B-spline edges) with the
-        # same faces, deviation and CAD comparison; 1x leaves them broken,
-        # 3x starts to move the output (test16 max deviation +38%)
-        _tolA = args.arc_tol if args.arc_tol and args.arc_tol > 0 else ARC_TOL_FACTOR * (
-            args.tol if args.tol and args.tol > 0 else auto_tol(_diag))
-        # ⚠️ AGAIN, while it finds something: a chain is judged with its
-        # neighbors as they are, and once theirs have become curves it can
-        # pass (a second pass: test9 -118 edges, 42 of them exact
-        # intersections; test13 351 -> 283; a third finds nothing)
-        _memo: set = set()
+    if arcs and not (only_a or args.no_arcs):
+        shape = _arcs(shape, args)
+    return shape, results, after_a
+
+
+def _fit_tol(shape, args) -> float:
+    """the fit's tolerance: --tol, or the part's own"""
+    if args.tol and args.tol > 0:
+        return args.tol
+    V = Topo(shape).vpos
+    return auto_tol(float(np.linalg.norm(V.max(axis=0) - V.min(axis=0))) if len(V) else 1.0)
+
+
+def _arcs(shape, args, skip: Sequence[np.ndarray] = ()):
+    """the arcs' passes (snap_arcs), then the seams'; skip: vertices of faces whose borders stay as they are"""
+    Log.banner("Arcs · the polylines that used to be CAD curves")
+    # ⚠️ TWICE THE FIT TOLERANCE (matrix of 28/11/2026, 18 meshes, -j 1):
+    # 2x turns +174 polylines into arcs (-98 B-spline edges) with the
+    # same faces, deviation and CAD comparison; 1x leaves them broken,
+    # 3x starts to move the output (test16 max deviation +38%)
+    _tolA = args.arc_tol if args.arc_tol and args.arc_tol > 0 else ARC_TOL_FACTOR * _fit_tol(shape, args)
+    # ⚠️ AGAIN, while it finds something: a chain is judged with its
+    # neighbors as they are, and once theirs have become curves it can
+    # pass (a second pass: test9 -118 edges, 42 of them exact
+    # intersections; test13 351 -> 283; a third finds nothing)
+    _memo: set = set()
+    for _pass in range(3):
+        shape, _n = snap_arcs(shape, _tolA, skip=skip, title="Arcs" if _pass == 0 else f"Arcs (pass {_pass + 1})", memo=_memo, threads=args.threads)
+        if not _n:
+            break
+    # ⚠️ THE ZIGZAGS ONLY ONCE THE EXACT CURVES HAVE HAD EVERY PASS. A
+    # seam's smooth curve takes whatever chain it fits, and in the same
+    # pass as the others it took, the first time round, runs that the
+    # second pass would have made a circle of (a section of test18: a
+    # 0.3 mm arc between two patches, 118 circles -> 117). So the seams
+    # get passes of their own, after the last one that found an exact
+    # curve; the exact curves are still tried first in these too.
+    if SEAMS:
         for _pass in range(3):
-            shape, _n = snap_arcs(shape, _tolA, title="Arcs" if _pass == 0 else f"Arcs (pass {_pass + 1})", memo=_memo, threads=args.threads)
+            shape, _n = snap_arcs(shape, _tolA, skip=skip, title="Arcs (seams)" if _pass == 0 else f"Arcs (seams, pass {_pass + 1})", memo=_memo, threads=args.threads, seams=True)
             if not _n:
                 break
-        # ⚠️ THE ZIGZAGS ONLY ONCE THE EXACT CURVES HAVE HAD EVERY PASS. A
-        # seam's smooth curve takes whatever chain it fits, and in the same
-        # pass as the others it took, the first time round, runs that the
-        # second pass would have made a circle of (a section of test18: a
-        # 0.3 mm arc between two patches, 118 circles -> 117). So the seams
-        # get passes of their own, after the last one that found an exact
-        # curve; the exact curves are still tried first in these too.
-        if SEAMS:
-            for _pass in range(3):
-                shape, _n = snap_arcs(shape, _tolA, title="Arcs (seams)" if _pass == 0 else f"Arcs (seams, pass {_pass + 1})", memo=_memo, threads=args.threads, seams=True)
-                if not _n:
-                    break
-    return shape, results, after_a
+    return shape
 
 
 if __name__ == "__main__":

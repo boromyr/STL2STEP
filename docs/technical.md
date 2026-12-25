@@ -33,7 +33,7 @@ check still runs (on `numpy` alone) and defects are reported but left unrepaired
 python refit.py part.stl
 ```
 
-This runs the default phase sequence (`A C A(0.005) C A(0.005)`, see below) and writes `part.step`
+This runs the default phase sequence (`A C A(0.005)`, with the CAD's faces: see below) and writes `part.step`
 next to the input. A few of the bundled test meshes are a good first try:
 
 ```bash
@@ -65,7 +65,7 @@ python viewer/server.py part.stl     # with part.stl already open
 ```
 
 opens a desktop window (pywebview: a normal Windows window drawn by the system's WebView2, the way
-Tauri apps are; three.js comes from a CDN) where you pick a mesh, set the phases and tolerances, run `refit.py` with its log streamed live, and look at
+Tauri apps are; three.js comes from a CDN) where you pick a mesh, set the tolerances, run `refit.py` with its log streamed live, and look at
 the result: input mesh, converted STEP and, when there is one, the `<name>_original.step` CAD, side
 by side. Faces are coloured by surface type (the triangles still left from the mesh in yellow), the
 B-Rep edges can be coloured by curve type, hovering a face shows its type, radius or angles and
@@ -103,7 +103,10 @@ pick cut them. The engine's sag and polygonal-edge limits follow the surface the
 5 edge tolerance ceilings off the facets (`HINT_MAX_DEV`; the page warns before Build): past that
 the group is refused - better tessellated than deformed (a torus picked over 27 faces of `test15`
 missed them by 6 mm). Validity, closure and volume are checked as for any face, and a group the
-engine refuses goes back to what the segmentation had made of it. The log ends with one line per
+engine refuses goes back to what the segmentation had made of it. On an STL that tells its CAD's
+faces a hand fix is one face more, over what the file says; a refused one gives its triangles back to
+the file's faces and the conversion starts over (five old fixes of `test15`, three of them refused,
+made 608 faces of its 88 when their triangles were left to the segmentation). The log ends with one line per
 hand fix, and the page shows them built or refused. On a closed section of `test18`'s window, the
 r 1.2 round along the bottom of the window (17 faces, 2,008 triangles) picked as Free-form: one
 B-spline face, its vertices within 2.5e-3 mm, and 228 faces in all instead of 235 (qa 0.047 mm).
@@ -125,7 +128,8 @@ by remeshing, so the vertices of a CAD export stay exact:
   them (a zero-width sliver the exporter tessellated as a fan of flat triangles, which flipping
   can't take away) removed and the crack zipped, the triangles on both sides split at each
   other's vertices (`test14`: 441 free edges → 11);
-- duplicate triangles: removed;
+- duplicate triangles: removed; a pair folded onto its own reverse goes whole (`test20`: taking one of
+  the two left a hole of 4 edges), while two bodies that touch on a triangle both keep theirs;
 - non-manifold edges and vertices: vertices split (bodies that touch come apart, nothing moves);
 - inconsistent winding: re-oriented coherently;
 - holes up to `--close-holes N` boundary edges (default 10): closed; bigger ones stay open;
@@ -139,6 +143,29 @@ are reported but left in.
 - **Phase A** (`-a`): merging of coplanar faces and collinear edges.
 - **Phase B** (`-b`): circular holes — cylindrical walls closed 360°, concave, with edges that are
   exact circles.
+- **Phase K** (an STL whose triangles are in the order its exporter wrote them): the file tells the CAD's
+  faces (`tools/stl_order.py`, below), and each is converted as the one face it is instead of being
+  looked for. No phase merges or grows anything across the border of two of them. A face goes on the
+  plane, cylinder, cone, sphere or torus its vertices lie on, to the file's precision, or within 5 µm
+  where the CAD approximated its edges: a cylinder rather than a cone whose taper is the rims' noise,
+  at the round radius that holds the vertices as well. Any other face is one B-spline sheet over its own
+  triangles, holes and all (`fit_sheet`: laid out on its mean plane, by the screw that sweeps a
+  thread, conformally or on a rectangle, fitted by least squares on ever finer grids); the curves of its border
+  between the vertices are data too, the same ones for the face across, so that its edges come out as
+  curves, and so are the long sides of its triangles where it would leave them (a fillet of `test15`, 22 mm
+  long, 0.14 → 0.014 mm). A face refused on its quadric, or on such a sheet, is tried once more on one held
+  at its vertices alone. Phase C is left with what the engine refused. The seam of a face going round lands where
+  the vertices of its two rims face each other, not only where a neighbour ends (`test12`'s two ø3.4
+  holes and `test11`'s ø5.4 bore, planes until then). At the end a border with no corner on it is
+  taken too, a straight one in pieces becomes a line, a fitted circle passes through its two ends (or
+  the STEP reader closes the gap with an edge a micron long, and the face can't be triangulated). A
+  file that reads back with a broken face gets its arcs again without the ones on that face; not valid
+  even so, the faces are looked for in the geometry, as for any other mesh. Against the CAD, before
+  (the faces the first conversion had cut hinted to a second one) and now:
+
+  | part | CAD faces whole | output faces | visible polylines | time |
+  | --- | --- | --- | --- | --- |
+@@TABLE@@
 - **Phase C** (`-c`): fillets, chamfers, countersinks, spotfaces, corner spheres, bosses — every
   region of facets that sits on a cylinder / cone / sphere / torus gets replaced by the analytic
   surface. Where no quadric describes the surface, the region is rebuilt with a B-spline.
@@ -326,10 +353,40 @@ are reported but left in.
   metres is the same part) and corrects it: up to 5 times the roughness (within 5 times the
   size's), down to an eighth of the median side, and never below 4 times the coordinate rounding.
   The factor (`TOL_FACTOR`, passed to the workers in `REFIT_TOL_FACTOR`) applies to every automatic
-  tolerance (`auto_tol`; `--tol` overrides it). On the 19 test meshes it is exactly 1: doubling the
-  tolerance for all had been tried (half the faces on `test15`'s top, but `test8` invalid, 25
-  circles fewer on `test16`), so a clean CAD mesh keeps the size's. Not verified: a conversion of a
-  really noisy mesh end to end.
+  tolerance (`auto_tol`; `--tol` overrides it). On the test meshes it is exactly 1: on nine parts
+  read off the geometry 0.7, 1.4 and 2 times as much reproduce 293, 294 and 294 CAD faces where 1
+  reproduces 298, so a clean CAD mesh keeps the size's.
+  A file can also have cut its coordinates to a few decimals, binary ones too, and then its curved
+  faces are off by that much while the flat ones along the axes stay exact: no roughness to read.
+  `_decimal_grid` finds the step (all the vertices lie on it: at most 31% do on the test meshes).
+  From either, noise or rounding, comes `MESH_ERR`, how far off its surface a vertex is, and where
+  the file tells the CAD's faces each is recognized by it. Before, a cylinder with 0.5 microns of
+  noise was never one within float32 and came out a B-spline. The edges' ceiling is then 5
+  tolerances instead of 20: noise doesn't deepen the mesh's chords. CAD faces reproduced one to one,
+  before → now, on copies of `test0` (82 faces), `test10` (142) and `test13` (57):
+
+  | copy | `test0` | `test10` | `test13` |
+  |---|---|---|---|
+  | noise 5e-4 mm | 37 → 68 | 75 → 132 | 20 → 53 |
+  | noise 2e-3 mm | 34 → 49 | 64 → 84 | |
+  | 3 decimals | 56 → 66 | 108 → 134 | 39 → 55 |
+  | 2 decimals | 39 → 48 | 49 → 83 | |
+  | in metres | 48 → 82 | 92 → 132 | 21 → 55 |
+
+  On other seeds of the same noise 452 of 505 against 240, in half the time, `test10` standing at
+  most 0.004 mm off the mesh instead of 0.027. Where the file doesn't tell its faces (the triangles
+  shuffled, `test4`; three seeds each) 693 of 825 against 680, in 905 faces instead of 1,173.
+  The last row is the unit. An STL has none, and the lengths in `refit.py` are millimetres of parts
+  30-300 mm across: in metres the last Phase A's 0.005 is 5 mm. A part less than 20 or more than
+  1000 across is worked on `UNIT` times its size, a power of two (exact in float32), and written
+  back at its own; the lengths given on the command line and in a hints file are the file's.
+  A line or a circle put on a region's border has to hold its vertices within twice the tolerance,
+  what the arcs' phase asks too (it was four times): the mesh has them on the true curve to float32,
+  and the wider yardstick made a hundred arcs of odd radii, 2-6 microns off, out of spline outlines
+  (`test8`'s letters, `test2`, and on `test9` a "circle" lying on a wall of r 404). It stays four
+  times where that is under a fifth of the chords' own sag (`_curve_tol`): there the alternative is
+  the polyline. On 25 parts the same 6,677 faces in the same time, 221 polyline segments fewer;
+  edges more than a micron off the CAD's: `test0` 10 → 4, `test10` 5 → 2, `test13` 15 → 13.
   What the mesh is exact to, and how deep its chords sag, doesn't depend on the tolerance asked.
   The tapered hexagonal hole of `test12` cut out on its own (`test/test12_foro.stl`, 69 mm across)
   gets by default a tolerance of 6.9e-4 mm where the whole part has 1.55e-3, and came out with 1,103
@@ -619,27 +676,47 @@ are reported but left in.
   segmenter; the right knee at 140 degrees is meshed coarser than its twins and keeps the exact torus
   and cylinder its facets lie on.
 
-The phases run in the order they're written on the command line. With no flags the sequence is
-`A C A(0.005) C A(0.005)`, the one that came out best on the test parts, every sequence run on all
-of them:
+Once the regions are settled, their borders are tidied. Up to 12 facets - loose, or a region of
+their own - go to the neighbour whose surface holds them as well as it holds its own; so do islands
+of up to 40 facets that no exact surface claims, within the fit tolerance, and the chords of a
+coarse wall go back to the wall. A free-form neighbour takes them only if no other free-form patch
+touches the group. Then the notches: facets wedged into the region beside them, and bumps of up to
+4 facets that lengthen the border by a tenth, change side where the other surface holds them
+(`test17`'s arch legs). An exact region gives up a facet only to a surface
+that holds it just as exactly.
+
+Phase A keeps ShapeFix's tolerances in check: on `test19` it gave a circle between a torus and a
+B-spline 6.45 mm - valid, the volume 4.5% short - so when a tolerance explodes only the invalid faces
+are fixed. And when the merge opens the shell (`test20`: a 0.05 × 0.001 mm face dropped, 4 free
+edges down to the file) it is done again leaving that sliver alone.
+
+The phases run in the order they're written on the command line. With no flags the sequence is `A C
+A(0.005)`, and `C A(0.005)` once more only where that C refused regions. Whatever the sequence,
+unless it is Phase A alone, the CAD's faces are read off the mesh too (`--contours`, on by default;
+`--no-contours` runs the phases alone): where the file tells them Phase K goes before the first C,
+`A K C A(0.005)`; otherwise the C and the A run once more, with the faces the first ones cut into
+pieces as hints. The sequences, every one run on all the test parts:
 
 - Phase B before C adds nothing (Phase C finds the holes itself) and costs time;
 - re-merging the planar faces at 0.005 mm leaves the part exactly as close to the mesh as the tight
   default, with far fewer faces;
-- a second Phase C after that re-merge finds what the first one couldn't, because the merged planes
-  give the curved regions their true boundaries (`test2` 96 → 82 faces, `test6` 98 → 89); a third
-  finds nothing;
+- a second Phase C after that re-merge finds what the first one couldn't when the phases run alone,
+  because the merged planes give the curved regions their true boundaries (`test2` 96 → 82 faces,
+  `test6` 98 → 89). With the CAD's faces it changed three parts of 25, `test19` (2,066 → 1,822
+  faces), `test17` (185 → 183) and a synthetic one (10 → 9): the only ones where the first one had
+  refused regions. So the default runs it only then, for 6% more time on the lot instead of 20%
+  (`-a -c -a 0.005 -c -a 0.005` always runs it: a sequence you write runs as written);
 - a wide first Phase A flattens fillets into planes before Phase C can see them.
 
 ```bash
-python refit.py part.stl                     # the default: A C A(0.005) C A(0.005)
-python refit.py part.stl -a -c -a 0.005      # one Phase C only, faster
+python refit.py part.stl                     # the default: A C A(0.005) with the CAD's faces
+python refit.py part.stl --no-contours       # the phases alone
 python refit.py part.stl -a -b -c -a 0.005   # holes first, the previous recipe
 ```
 
 ### Speed and `-j`
 
-`-j N` starts N worker processes at once (default: the machine's cores minus two, at most 22) and
+`-j N` starts N worker processes at once (default: 8, or the machine's cores minus two if fewer) and
 every phase that follows uses them: the seeds of the curved phases (both rounds), the type review,
 the exact consensus and the refits of the segmentation, the fits of the promoted merges and the
 checks of the arcs. Phase A and the in-solid replacements stay on one core: they change a shared
@@ -649,7 +726,10 @@ taking one only where nothing it depended on has changed since, otherwise comput
 itself (the same regions with `-j 1` and `-j 22` on `test15`, `test16` and `test17`). On a
 24-core machine, against the previous version: `test16` 2,055 → 409 s, `test15` 1,414 → 900 s,
 `test17` 546 → 228 s, each with the very same file, and `test14` 1,971 → 1,486 s; the 13-part
-suite comes out identical, in about half the time. With `-v` the log lists where each segmentation spent its time
+suite comes out identical, in about half the time. More than eight only cost: alone on that
+machine, now that most of a conversion is in the main process, `test17` takes 466 s with 22 workers,
+448 with 12 and 399 with 8 (9.9, 6.1 and 4.5 GB in all), `test18` 145 and 141, and 135 with 6, and
+the parts that take a minute don't tell 6 from 22. With `-v` the log lists where each segmentation spent its time
 (`Segmentation steps: ...`).
 The merges of weak regions into one B-spline try a group's neighbours in turn until one union
 holds - a fit of 0.1-0.3 s each, 766 of them on the closed section of `test18`'s window, 618 that
@@ -703,6 +783,10 @@ ones 611 → 286, the same 118 circles and 3 ellipses, 0.023 mm from the mesh be
 the 13 short parts keep every circle and ellipse (`test16` 2,515 → 2,361 straight edges, `test8`
 808 → 733 with the seams alone). `--no-seams` turns these passes off.
 
+If the finished part has a broken face, only the arcs on it are refused and the pass is run again, up
+to three times (`test19`'s second pass used to lose all its 959 arcs to one face), and an arc that
+leaves a B-spline face the mesher can no longer triangulate is refused too.
+
 The STEP file is written without pcurves (the edges' 2D curves on the faces), as CAD systems do:
 the reader rebuilds them, and the file is 3-7 times smaller. The output is read back right away
 and checked (validity, free edges, every face triangulated against its own area); the faces that
@@ -718,7 +802,12 @@ for in the face's own (u, v), at any angle and between two straight edges too: t
 meet in space, but `test12`'s 5.3 and 13.8 mm edges at a right-angled corner touched in a T 2.1e-4
 from their vertex once read back. A hole may be filled by two or three slivers together (an
 ellipse, its chord and a 0.03 mm edge): they go as one. `test12`, whose file read back with one or
-three invalid faces, now reads back valid.
+three invalid faces, now reads back valid. Two arcs running into a narrow tip can cross before it:
+`test9`'s lens, 9.6 mm long and 0.11 wide between an r 400 and an r 82 arc, had them end 6.6e-4 mm
+apart, the wrong way round, and cross 0.014 mm from the vertex. Ending them at the crossing broke
+the face beside; they are redrawn through common ends and their own midpoints instead - two circles
+through the same two points meet nowhere else - and the file is written, read back and mended again
+until it holds (three times at most).
 The reader's own pcurves can also break a face the part had whole: `test12`'s 55×26 patch over a
 blend (115 mm²) has an edge 6.7e-3 off its surface, its projected pcurve came back ending 0.003
 off its neighbours' in (u, v), the reader closed both gaps with degenerate edges and no mesher
@@ -734,10 +823,26 @@ whose pcurve ended 0.001 in (u, v) from the next line's - 1.2 µm on the surface
 file declares as its precision - and the reader closed it with a degenerate edge, a hole of 16 mm²
 with pcurves or without. When the pcurves don't help, the faces to blame have their pcurves' ends
 moved onto one point at each vertex, on a copy (a face left invalid gets its pcurves back), and the
-copy is written if it reads back faithful. A
+copy is written if it reads back faithful. The same is done up front for every face, of any type, that
+the file read back can't triangulate at one of five settings: each is tried alone in a file of its
+own, and written so if it meshes at more of them (`test19`: 3 faces that were holes at the viewer's
+settings → 0, `test20`: 5 over 0.03 mm² → 2). A face going all the way round is also cut open where its
+border stays within the one turn: `test20`'s countersink had its seam under a lobe of its rim, spanned
+1.1 turns and came out of the mesher five times its size, its hole capped (2.09 → 0.15 mm from the
+mesh). A
 degenerate edge on a surface that has no pole there (a plane, a cylinder, a torus with R > r) is
 dropped before writing: the reader made a wire of its own out of one, and a 0.33 mm² face of a
 `test14` spindle torus came back as the whole torus, 36,342 mm².
+
+With the faces known (Phase K), a face narrower than the tolerance can't cost the conversion. Where
+`test19`'s triangles fold on themselves a B-spline sheet had been laid on 44 of them, 0.5 mm long and
+3e-4 wide: its rims cross, and neither pcurves nor other arcs around it make it valid once read back.
+The curved slivers that a trial file breaks go back to flat triangles before the arcs, and so does one
+that breaks later; the arcs are made again, without those on a broken face's border, only while there is
+something to change. Slivers that stay broken all the same are left in the file, and the log says so.
+Before, the part was converted again by the geometry: `test19` with `-a -c -a` took 36 minutes and
+rebuilt 536 of the CAD's 1,385 faces whole, now 9 minutes and 1,313. If a broader face stays broken that
+still happens, but the file with the known faces is kept beside, as `<OUT>_known.step`.
 
 ## Repository layout
 
@@ -766,8 +871,9 @@ dropped before writing: the reader made a wire of its own out of one, and a 0.33
     conversion's every edge lies on a contour - "moved" (a contour within a facet, the edge not on
     it: a row of facets given to the neighbour) or "unseen" (no contour there) - and lists the strong
     contours no edge covers (a face across a crease); `--near X,Y,Z,R`, `--png` (contours red on the
-    mesh or on the output's faces by kind), `--json`. Importable: `Contours(topo)`, `.polylines()`,
-    `.faces()`, `.follow(shape)`. A coarse curved wall (a few large facets, each its own flat) is put back
+    mesh or on the output's faces by kind), `--json`. Importable: `Contours(topo, path)`, `.polylines()`,
+    `.faces()`, `.follow(shape)`. Where the STL is in its exporter's order the faces come from there
+    instead (`stl_order.py`, below; `.by_order` tells). A coarse curved wall (a few large facets, each its own flat) is put back
     together by `grow_axial`: the largest face on a cylinder or cone takes every neighbour whose vertices
     lie on that same surface, and faces too small to fit alone join when together they are one
     cylinder or cone (test9's lettered wall, r 271 mm: 35 faces → 1).
@@ -779,7 +885,36 @@ dropped before writing: the reader made a wire of its own out of one, and a 0.33
     cylinders, cones and tori its vertices lie on within 1 µm. Each group carries `"max_dev": 2`: its
     surface may stand off the vertices and the facets by two edge tolerance ceilings (hand fixes: five,
     vertices only).
-  - [`tools/refit_contours.py`](../tools/refit_contours.py) — refit helped by contours: convert, take the
+    A free-form group nothing holds gets a second try in pieces, cut by where its normals point,
+    then where they start to turn faster (a round tangent to a free-form wall): kept only if the
+    pieces are fewer than the regions of the automatic segmentation they replace, and never where
+    one of those already has 70% of the group. `test18` 247 → 228 faces, 23 → 21 arcs left as
+    polylines; the synthetic round along a spline edge 46 → 36 faces. `test15` and `test17` stay as they were.
+  - [`tools/stl_order.py`](../tools/stl_order.py) — the CAD's faces read from the order of the triangles.
+    Autodesk's exporter (Fusion, Inventor; the header says `STLB ATF`) writes an STL face by face, and
+    each face's triangles by a walk that can be replayed: strips, started one after the other around
+    the face's border, then the inside. 99% of the CAD's faces replay without a step out of place,
+    a wrong grouping hardly ever, so the faces are the best cutting of the file into runs - scored
+    by the walk, by the angles at the inner edges (at a tangent edge half the turn of the rounds
+    beside) and by the exact surface each run lies on, with weights (`stl_order.json`) learned from
+    seven parts with their CAD beside them. Whole faces, each part judged by weights learned on the
+    other six, against exact distances from the CAD (before: the network of contours above):
+    `test0` 76 → 99%, `test10` 91 → 98%, `test13` 74 → 100%, `test12` 72 → 97%, `test14` 66 → 97%,
+    `test19` 39 → 92%, `test20` 74 → 96%. 1-10 s a part, 27 s for test14's 189 thousand triangles;
+    a minute once, to compile. Two more exporters are read with the same weights: an older one of
+    Autodesk's (`test15`), which triangulates flat faces, and some others, out of its walk, and the one
+    whose header says `<stl unit=MM>` (`test9`), whose strips turn on either side of the border. Five parts
+    with their CAD, written again in these two orders: 92% and 73% of 2,746 faces whole. `test15`
+    150 → 88 faces, its thread one helical face, `test9` its letters' floors and walls whole, both in less
+    than half the time. It needs numba, and gives way to the contours above for a file in
+    another order (`test4`, `test5`, `test17`) or re-written by another program.
+    `surfaces` tells what each face lies on: the simplest of plane, cylinder or cone, sphere and torus
+    that holds every vertex to the file's precision, else within 5 µm with most vertices on it, or off
+    it by a hundredth of what they are off a plane, or all by a thousandth (the CAD's own type for 94-100% of the analytic area,
+    2-12% of the free-form one taken for a quadric it is within microns of). refit's Phase K converts them.
+    `python -c "import sys; sys.path.insert(0, 'tools'); import stl_order as s; print(s.faces(s.read('test/test0.stl')).max() + 1)"`
+  - [`tools/refit_contours.py`](../tools/refit_contours.py) — refit helped by contours. A mesh whose
+    triangles tell the CAD's faces: one conversion with them (Phase K above). Any other: convert, take the
     hints above, convert again (the first output kept as `<OUT>_pass1.step`). On test12 whole CAD faces
     943 → 969 and false edges 5.1 → 3.1 m at the same largest tolerance; test12_foro 503 → 278 faces;
     test18, test15 a few faces fewer with their cylinders and tori kept; test0, 4, 13 untouched; test9
@@ -796,7 +931,7 @@ dropped before writing: the reader made a wire of its own out of one, and a 0.33
     within 2.5 caps): test9's coarse rim blend, 0.061 mm against a 0.059 cap, chords 0.05; its fine
     faces' wiggly patches (0.07-0.1 mm on chords of 0.002) stay out. A hint facet that a neighbour's
     conversion rebuilt (ReShape) is found again by its vertices (`Engine._refresh_fobjs`: test9's
-    coarse cones, "region's faces no longer present" 9 → 0). test9 on the viewer's options (`-a -c -a
+    coarse cones, "region's faces no longer present" 9 → 0). test9 with one Phase C (`-a -c -a
     0.005`): 1041 → 563 faces, largest tolerance 0.15 mm. The
     coarse rims those faces leave - one 16 mm chord per neighbor, 0.08-0.12 mm off both exact surfaces -
     become arcs at the end (`snap_arcs` takes a single chord whose tolerance is past twice its own: the
@@ -804,10 +939,12 @@ dropped before writing: the reader made a wire of its own out of one, and a 0.33
     surfaces with no closed-form meet the spline through their meet walked by Newton - not
     GeomAPI_IntSS, which hung for 35 minutes on one chord).
     `python tools/refit_contours.py test/test12.stl -o out.step -j 20`, the same as `python refit.py
-    test/test12.stl -o out.step --contours -j 20`: one process, the mesh read and the first Phase A made
-    once, the second conversion's first segmentation taken from the cache, the same output byte for byte;
-    `--from FIRST.step` starts from a conversion already made (steps 2-3 only, half the time). In the viewer: **With contours** beside
-    Report, or **Refine with contours** under the Convert button once a conversion is shown.
+    test/test12.stl -o out.step -j 20`: one process, the mesh read and the first Phase A made
+    once, the second conversion's first segmentation taken from the cache, the same output byte for byte.
+    A second conversion that doesn't read back valid, or has a tenth more faces, isn't kept: the first stays.
+    `--from FIRST.step` starts from a conversion already made (steps 2-3 only, half the time; not used
+    where the file tells the faces). In the viewer every conversion is with contours but **Only A**;
+    **Refine with contours** shows under the Convert button for one that was made without.
   - other scripts (`align.py`, `cadfit.py`, `cadinfo.py`, `extra.py`, `icp.py`, `leak.py`,
     `mancanti.py`, `mkmix.py`, `rbrep.py`, `segnali.py`) — analysis and debug tools
     used during development.

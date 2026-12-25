@@ -160,9 +160,6 @@ select.field { cursor: pointer; }
 #go:disabled { background: #2a2e36; color: #5c626d; cursor: default; filter: none; }
 #refine { background: transparent; border: 1px solid var(--accent); color: var(--accent); display: none; margin-top: 8px; }
 #cancel { background: transparent; border: 1px solid #5a3434; color: var(--err); display: none; }
-.presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 9px; margin-bottom: 8px; }
-.presets button { border: 0; background: transparent; color: var(--muted); padding: 6px 2px; border-radius: 6px; cursor: pointer; font-size: 12.5px; }
-.presets button.on { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .checks { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; margin-top: 6px; }
 .checks label { display: flex; align-items: center; gap: 7px; font-size: 13px; color: #b7bcc5; cursor: pointer; min-height: 26px; }
 .checks input { accent-color: var(--accent); }
@@ -309,15 +306,6 @@ table.stats tr.gap td { padding-top: 10px; }
       <input type="file" id="fileinput" accept=".stl,.step,.stp" hidden>
     </div>
 
-    <h3>Phases</h3>
-    <div class="presets" id="presets">
-      <button data-seq="" class="on" title="A C A(0.005) C A(0.005)">Default</button>
-      <button data-seq="-a -c -a 0.005" title="one Phase C only">Fast</button>
-      <button data-seq="-a -b -c -a 0.005" title="holes first">Holes</button>
-      <button data-seq="-a" title="only merging coplanar faces">Only A</button>
-    </div>
-    <input id="seq" class="field wide" placeholder="A C A(0.005) C A(0.005)" spellcheck="false">
-
     <h3>Tolerances</h3>
     <div class="row"><label for="tol" title="--tol: the only tolerance of phases B and C">Tolerance <span class="hint">--tol</span></label><input id="tol" class="field num" placeholder="auto" inputmode="decimal"></div>
     <div class="row"><label for="lintol" title="--lin-tol: the first Phase A's tolerance">Phase A <span class="hint">--lin-tol</span></label><input id="lintol" class="field num" placeholder="auto" inputmode="decimal"></div>
@@ -328,7 +316,7 @@ table.stats tr.gap td { padding-top: 10px; }
       <label><input type="checkbox" id="o_verbose"> Verbose</label>
       <label><input type="checkbox" id="o_nofree"> No B-spline</label>
       <label><input type="checkbox" id="o_noarcs"> No arcs</label>
-      <label title="tools/refit_contours.py: convert, find the faces of the mesh the conversion cut into pieces (tools/contours.py), convert again with them as hints. Twice the time; the first output kept as &lt;name&gt;_pass1.step"><input type="checkbox" id="o_contours"> With contours</label>
+      <label title="-a: only the coplanar faces merged, no curved face looked for; written as &lt;name&gt;_phaseA.step"><input type="checkbox" id="o_onlya"> Only A</label>
     </div>
     <details>
       <summary>More options</summary>
@@ -351,7 +339,7 @@ table.stats tr.gap td { padding-top: 10px; }
     <div id="cmd" title="Click to copy"></div>
     <div id="cmdnote"></div>
     <button class="big" id="go" disabled>Convert to STEP</button>
-    <button class="big" id="refine" title="The conversion shown, refined: the faces of the mesh it cut into pieces (tools/contours.py) converted again as hints - the second pass only. The one shown is kept as &lt;name&gt;_pass1.step">Refine with contours</button>
+    <button class="big" id="refine" title="The conversion shown, refined: the faces of the mesh it cut into pieces (tools/contours.py) converted again as hints - the second pass only; the one shown is kept as &lt;name&gt;_pass1.step. An STL written by Fusion or Inventor is converted anew instead, with the faces its triangles tell">Refine with contours</button>
     <button class="big" id="cancel">Cancel</button>
     <div id="runstate">
       <div class="top"><div class="spin" id="runspin"></div><div class="ph" id="runphase"></div><div class="tm" id="runtime"></div></div>
@@ -1987,6 +1975,7 @@ async function pickInput(path) {
   const rel = await (await fetch(`/api/related?path=${encodeURIComponent(path)}&args=${encodeURIComponent(buildArgs())}&output=${encodeURIComponent($("#output").value.trim())}`)).json();
   if (S.input !== path) return;
   S.paths.output = rel.output || null;
+  S.outCtr = !!rel.contours;
   S.paths.cad = rel.original && rel.original !== path ? rel.original : null;
   S.mesh = rel.mesh || null;
   refreshTabs();
@@ -2025,8 +2014,7 @@ const FLAGS = [
 ];
 function buildArgs() {
   const a = [];
-  const seq = $("#seq").value.trim();
-  if (seq) a.push(seq);
+  if ($("#o_onlya").checked) a.push("-a");   // (not remembered: every start is the whole conversion)
   const tol = $("#tol").value.trim(), lt = $("#lintol").value.trim();
   if (tol) a.push("--tol", tol);
   if (lt) a.push("--lin-tol", lt);
@@ -2044,9 +2032,9 @@ function updateCmd() {
   const inp = S.input ? q(base(S.input)) : "<file>";
   const outField = $("#output").value.trim();
   const hints = useHints() ? ` --hints ${q(base(S.fix.path))}` : "";
-  $("#cmd").textContent = `python ${$("#o_contours").checked ? "tools/refit_contours.py" : "refit.py"} ${inp}${args ? " " + args : ""}${hints}${outField ? " -o " + q(outField) : ""}`;
-  $$("#presets button").forEach((b) => b.classList.toggle("on", b.dataset.seq === $("#seq").value.trim()));
+  $("#cmd").textContent = `python refit.py ${inp}${args ? " " + args : ""}${hints}${outField ? " -o " + q(outField) : ""}`;
   saveOpts();
+  syncRefine();
   clearTimeout(outTimer);
   if (S.input) outTimer = setTimeout(async () => {
     const r = await (await fetch(`/api/default-output?input=${encodeURIComponent(S.input)}&args=${encodeURIComponent(args)}&output=${encodeURIComponent(outField)}`)).json();
@@ -2056,11 +2044,10 @@ function updateCmd() {
   }, 200);
 }
 $$("#panel input").forEach((el) => el.addEventListener("input", updateCmd));
-$$("#presets button").forEach((b) => b.addEventListener("click", () => { $("#seq").value = b.dataset.seq; updateCmd(); }));
 $("#cmd").addEventListener("click", () => { navigator.clipboard?.writeText($("#cmd").textContent); flash($("#cmd")); });
 function flash(el) { el.style.borderColor = "var(--accent)"; setTimeout(() => (el.style.borderColor = ""), 400); }
 
-const OPT_IDS = ["seq", "tol", "lintol", "threads", "extra", ...FLAGS.map((f) => f[0]), "o_j1", "o_hints", "o_contours"];
+const OPT_IDS = ["tol", "lintol", "threads", "extra", ...FLAGS.map((f) => f[0]), "o_j1", "o_hints"];
 // (the hand fixes go in when there are any and the box is ticked; the server adds the path)
 const useHints = () => !!(S.fix.path && S.fix.groups.length && $("#o_hints").checked);
 function saveOpts() {
@@ -2107,20 +2094,20 @@ $("#logbtn").addEventListener("click", () => showLog(!$("#log").classList.contai
 $("#logclose").addEventListener("click", () => showLog(false));
 $("#logcopy").addEventListener("click", () => { navigator.clipboard?.writeText($("#logtext").innerText); flash($("#logcopy")); });
 
-// "Refine with contours": only for a mesh input with its conversion shown, nothing running
+// "Refine with contours": only for a mesh input with its conversion shown, made without them, nothing running
 function syncRefine() {
-  const ok = !!(S.input && S.paths.output && !S.job && /\.stl$/i.test(S.input));
+  const ok = !!(S.input && S.paths.output && !S.outCtr && !S.job && /\.stl$/i.test(S.input) && !$("#o_onlya").checked);
   $("#refine").style.display = ok ? "block" : "none";
 }
-$("#go").addEventListener("click", () => startRun({ contours: $("#o_contours").checked }));
+$("#go").addEventListener("click", () => startRun({}));
 $("#refine").addEventListener("click", () => S.paths.output && startRun({ refine: true, output: S.paths.output }));
 async function startRun(how) {
   if (!S.input || S.job) return;
-  const body = { input: S.input, args: buildArgs(), output: how.output || $("#output").value.trim(), hints: useHints(), contours: !!how.contours, refine: !!how.refine };
+  const body = { input: S.input, args: buildArgs(), output: how.output || $("#output").value.trim(), hints: useHints(), refine: !!how.refine };
   const res = await fetch("/api/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const j = await res.json();
   if (!res.ok) { toast(j.error); return; }
-  S.job = { id: j.id, input: S.input, next: 0, output: j.output, phase: "Starting…", t0: performance.now(), summary: [], fixres: {}, contours: body.contours || body.refine };
+  S.job = { id: j.id, input: S.input, next: 0, output: j.output, phase: "Starting…", t0: performance.now(), summary: [], fixres: {} };
   clearPick();
   renderFixes();
   $("#logtext").textContent = "";
@@ -2150,9 +2137,11 @@ async function poll() {
     for (const s of st.lines) {
       const b = /^== (.*?)\s*─*$/.exec(s);
       if (b) job.phase = b[1];
-      if (/^\[✓\] .*input faces -> /.test(s) || /^\[✓\] Phase .*regions converted/.test(s)) job.summary.push(s.replace(/^\[✓\]\s*/, ""));
-      // (tools/refit_contours.py: how many faces contours.py gave as hints, or none)
-      const ch = /^\s+(\d+ faces \(.*?\))|^\s+(none: the conversion stays|contours\.py failed.*)/.exec(s);
+      if (/^\[✓\] .*input faces -> /.test(s) || /^\[✓\] Phase (?!.*: 0\/0 ).*regions converted/.test(s)) job.summary.push(s.replace(/^\[✓\]\s*/, ""));
+      // (--contours: the CAD's faces told by the order of the file's triangles - or, below, how many contours.py gave as hints)
+      const kf = /^\[i\] The order of the file's triangles tells the CAD's faces: ([\d,]+)/.exec(s);
+      if (kf) job.summary.push(`CAD faces told by the file: ${kf[1]}`);
+      const ch = /^(?:\[[i!]\]|\s)\s+(?:(\d+ faces \(.*?\)) -> .*\.contours\.json$|(none: the conversion stays|contours\.py failed.*))/i.exec(s);
       if (ch) job.summary.push("Contours: " + (ch[1] ? ch[1] + " given as hints" : ch[2]));
       // the hand fixes' outcome (refit.py: "Hand fix N (type): ..."; the last word wins)
       const hf = /^\[(✓|!)\] Hand fix (\d+) \((.*?)\): (.*)$/.exec(s);
@@ -2188,15 +2177,16 @@ async function poll() {
     updateCmd();
     if (S.input === job.input) {
       S.paths.output = st.output;
+      S.outCtr = st.contours;
       refreshTabs();
       await loadTab("output", true, true);
       await refreshHints();
       S.fix.results = job.fixres;
-      S.fix.ctr = job.contours ? await loadCtrHints(st.output, job.fixres) : [];
+      S.fix.ctr = st.contours ? await loadCtrHints(st.output, job.fixres) : [];
       const nf = Object.keys(job.fixres).length;
       if (nf) {
         const ok = Object.values(job.fixres).filter((r) => r.ok).length;
-        fixTag(`${job.contours ? "Hints (hand fixes and contours)" : "Hand fixes"}: <span class="hl">${ok} of ${nf} built</span>` + (ok < nf ? " · the others are back as they were (see the list)" : ""), 9000);
+        fixTag(`${S.fix.ctr.length ? "Hints (hand fixes and contours)" : "Hand fixes"}: <span class="hl">${ok} of ${nf} built</span>` + (ok < nf ? " · the others are back as they were (see the list)" : ""), 9000);
       }
     }
   }
@@ -2316,7 +2306,6 @@ window.addEventListener("pywebviewready", () => { document.body.classList.add("n
   loadOpts();
   const info = await (await fetch("/api/info")).json();
   $("#enginepath").innerHTML = `${escapeHtml(info.refit)}<br>${escapeHtml(info.python)}`;
-  if (!$("#threads").value) $("#threads").placeholder = `auto (${info.cpus})`;
   let last = new URLSearchParams(location.search).get("open") || "";
   if (!last) try { last = localStorage.getItem("refit.input") || ""; } catch {}
   await loadFiles();

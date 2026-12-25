@@ -4,6 +4,8 @@ test_geometry.py - seconds-long checks of refit.py's pure geometry the batteries
     python tools/test_geometry.py
 """
 import os, sys, math, json, tempfile, unittest
+from types import SimpleNamespace
+
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -53,6 +55,40 @@ class NearCoaxCircle(unittest.TestCase):
         tilt = np.array([0.0, math.sin(math.radians(5)), math.cos(math.radians(5))])
         P0, P1 = np.array([10.0, 0, 0]), np.array([0.0, 10.0, 0])
         self.assertIsNone(R._near_coax_circle(cylinder(10.0), cylinder(10.0, axis=tilt), P0, P1, 1e-3))
+
+
+class SettleNotches(unittest.TestCase):
+    def settle(self, r_a, r_b):
+        """A capped r 5 cylinder of 24 x 10 quads, rows 0-4 region A and 5-9 region B, one quad of row 5 left to A."""
+        n, m = 24, 10
+        p = lambda i, j: (5 * math.cos(2 * math.pi * i / n), 5 * math.sin(2 * math.pi * i / n), 1.3 * j)
+        T = [t for j in range(m) for i in range(n) for t in ((p(i, j), p(i + 1, j), p(i + 1, j + 1)), (p(i, j), p(i + 1, j + 1), p(i, j + 1)))]
+        T += [t for i in range(n) for t in (((0, 0, 0), p(i + 1, 0), p(i, 0)), ((0, 0, 1.3 * m), p(i, m), p(i + 1, m)))]
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "c.stl")
+            with open(f, "w") as h:
+                h.write("solid c\n" + "".join("facet normal 0 0 0\nouter loop\n" + "".join("vertex %r %r %r\n" % v for v in t) + "endloop\nendfacet\n" for t in T) + "endsolid c\n")
+            topo = R.Topo(R.read_input(f)[0])
+        A, B, bump = [], [], []
+        for i in range(topo.nF):
+            x, y, z = topo.cents[i]
+            if abs(topo.norms[i][2]) > 0.5:
+                continue
+            row, col = int(z // 1.3), int((math.atan2(y, x) % (2 * math.pi)) // (2 * math.pi / n))
+            if row == 5 and col == 3:
+                bump.append(i)
+            (A if row < 5 or i in bump else B).append(i)
+        self.assertEqual(len(bump), 2)
+        seg = R.types.SimpleNamespace(topo=topo, tol_fit=1e-3, face_tol=lambda p, i: 2e-2, _chords_cap=lambda regions: math.inf)
+        out = R.Segmenter._settle_notches(seg, [R.describe_region(cylinder(r_a), topo, A), R.describe_region(cylinder(r_b), topo, B)])
+        return set(bump) & set(out[0].faces)
+
+    def test_exact_region_keeps_its_facets(self):
+        # B holds the bump within its own worst point, 1e-2 worse than A's exact surface
+        self.assertEqual(len(self.settle(5.0, 5.01)), 2)
+
+    def test_bump_goes_to_a_surface_as_exact(self):
+        self.assertEqual(len(self.settle(5.0, 5.0)), 0)
 
 
 class LoadHints(unittest.TestCase):
@@ -105,6 +141,81 @@ class AnalyzeMesh(unittest.TestCase):
         self.assertEqual(info["rough"], 0.0)
 
 
+class MeshError(unittest.TestCase):
+    """how far off its surface the mesh says a vertex is (read_stl): coordinates cut to a few decimals"""
+
+    TEST0 = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "test", "test0.stl")
+
+    def read(self, tris):
+        import mkmix
+        with tempfile.TemporaryDirectory() as d:
+            mkmix.write(os.path.join(d, "a.stl"), np.asarray(tris, float))
+            R.read_stl(os.path.join(d, "a.stl"))
+        return R.MESH_ERR, R.MESH_INFO
+
+    def setUp(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        self.level, R.Log.level = R.Log.level, 100
+
+    def tearDown(self):
+        R.Log.level = self.level
+
+    def test_rounded_coordinates(self):
+        import mkmix
+        T = mkmix.read(self.TEST0)
+        err, info = self.read(T)
+        self.assertEqual((err, info["tol_from"]), (0.0, "size"))
+        err, info = self.read(np.round(T, 3))
+        self.assertAlmostEqual(err, 3e-4)
+        self.assertEqual(info["tol_from"], "coordinate grid")
+        self.assertAlmostEqual(info["tol"], 1.2e-3)
+
+    def test_flat_faces_at_round_sizes(self):
+        # (on a grid of 0.5 mm, and exact)
+        P = np.array([[x, y, z] for x in (0, 40.5) for y in (0, 30) for z in (0, 12)], float)
+        Q = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+        self.assertEqual(R._decimal_grid(P), 0.1)
+        self.assertEqual(self.read([P[[q[0], q[i], q[i + 1]]] for q in Q for i in (1, 2)])[0], 0.0)
+
+
+class Units(unittest.TestCase):
+    def test_a_power_of_two_into_the_range(self):
+        self.assertEqual([R._unit_for(d) for d in (49.2, 20.0, 1000.0, 1.937, 0.0492, 2617.0, 0.0)], [1.0, 1.0, 1.0, 16.0, 512.0, 0.25, 1.0])
+
+    def test_hints(self):
+        g = {"type": "auto", "points": [[1, 2, 3]], "areas": [2.0], "max_dev": 2.0, "surface": {"kind": "axial", "center": [1, 0, 0], "axis": [0, 0, 1], "r0": 5.0, "slope": 0.1}}
+        h = R._hint_units([g], 4.0)[0]
+        self.assertEqual((h["points"], h["areas"], h["max_dev"]), ([[4.0, 8.0, 12.0]], [32.0], 2.0))
+        self.assertEqual((h["surface"]["center"], h["surface"]["axis"], h["surface"]["r0"], h["surface"]["slope"]), ([4.0, 0.0, 0.0], [0, 0, 1], 20.0, 0.1))
+        self.assertEqual(R._hint_units([h], 0.25)[0]["points"], [[1.0, 2.0, 3.0]])
+
+    def test_a_part_in_metres_comes_back_its_size(self):
+        import mkmix
+        T = mkmix.read(MeshError.TEST0) * 1e-3
+        with tempfile.TemporaryDirectory() as d:
+            mkmix.write(os.path.join(d, "m.stl"), T)
+            try:
+                self.assertEqual(R.main([os.path.join(d, "m.stl"), "-a", "-j", "1", "--quiet"]), 0)
+                self.assertEqual(R.UNIT, 512.0)
+            finally:
+                R.UNIT, R.UNIT_AUTO, os.environ["REFIT_UNIT"], R.Log.level = 1.0, False, "1.0", 20
+            sh = R.read_step(os.path.join(d, "m_phaseA.step"))[0]
+        V = R.Topo(sh).vpos
+        self.assertLess(float(np.abs(np.ptp(V, axis=0) - np.ptp(T.reshape(-1, 3), axis=0)).max()), 1e-7)
+        self.assertTrue(R.is_valid(sh))
+
+
+class CurveTol(unittest.TestCase):
+    def arc(self, r, chord, n=8):
+        a = np.arange(n) * 2.0 * math.asin(0.5 * chord / r)
+        return np.c_[r * np.cos(a), r * np.sin(a), np.zeros(n)]
+
+    def test_twice_only_far_under_the_chords_sag(self):
+        self.assertEqual(R._curve_tol(self.arc(23.5, 2.0), 1.4e-3), 2.8e-3)     # sag 0.021
+        self.assertEqual(R._curve_tol(self.arc(0.725, 0.12), 1.4e-3), 1.4e-3)   # sag 0.0025: test8's letters
+        self.assertEqual(R._curve_tol(np.eye(3), 1.4e-3), 1.4e-3)
+
+
 class LongFacetPoints(unittest.TestCase):
     def test_flat_triangle_gets_a_grid(self):
         # sides 10, 5, 5.01: a vertex on a chord, compact against its SHORTEST side
@@ -115,6 +226,494 @@ class LongFacetPoints(unittest.TestCase):
     def test_compact_triangle_none(self):
         V = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, math.sqrt(3.0) / 2.0, 0.0]])
         self.assertEqual(len(R._long_facet_points(V)), 0)
+
+
+class Folds(unittest.TestCase):
+    TET = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]
+
+    def test_fold_goes_whole(self):
+        # side 0-1 of the tetrahedron opened by a fold through a vertex of its own (4)
+        T, n = R._cancel_folds(np.array(self.TET + [[0, 1, 4], [1, 0, 4]]))
+        self.assertEqual((n, T.tolist()), (2, self.TET))
+
+    def test_touching_bodies_stay(self):
+        # two tetrahedra on the same triangle 0-1-2
+        two = np.array(self.TET + [[0, 1, 2], [1, 0, 4], [2, 1, 4], [0, 2, 4]])
+        T, n = R._cancel_folds(two)
+        self.assertEqual((n, len(T)), (0, 8))
+
+
+class SeamOverhang(unittest.TestCase):
+    def overhang(self, low, A, B):
+        # rings on a unit cylinder: a circle at z 1 (vertex 0 at u 0), the lower ring at the angles `low`
+        up = np.radians(np.arange(0.0, 360.0, 20.0))
+        u = np.concatenate([up, np.radians(low)])
+        eng = object.__new__(R.Engine)
+        eng.topo = SimpleNamespace(vpos=np.column_stack([np.cos(u), np.sin(u), np.repeat([1.0, 0.0], [len(up), len(low)])]))
+        sp = SimpleNamespace(uv=lambda P: (np.arctan2(P[:, 1], P[:, 0]), P[:, 2]))
+        ring = lambda a, n: SimpleNamespace(chains=[SimpleNamespace(verts=[*range(a, a + n), a])])
+        return eng._seam_overhang([ring(0, len(up)), ring(len(up), len(low))], sp, A, len(up) + B)
+
+    def test_plain_rings_none(self):
+        self.assertEqual(self.overhang(np.arange(0.0, 360.0, 20.0), 0, 0), 0.0)
+
+    def test_tongue_reaching_back_past_the_seam(self):
+        # the lower ring turns back 40 degrees before going round (test20's countersink)
+        low = [0.0, -20.0, -40.0, -20.0, 0.0, 20.0, *np.arange(40.0, 320.0, 20.0)]
+        self.assertAlmostEqual(self.overhang(low, 0, 0), math.radians(40.0), places=6)
+        self.assertEqual(self.overhang(low, 5, 9), 0.0)  # from u 100, clear of the tongue: one turn
+
+
+class RingInLine(unittest.TestCase):
+    def moved(self, u_top, u_low, kind=R.AXIAL, off=0.0):
+        # a cone's two rims, the top one a whole circle cut at u_top, the other one's vertex at u_low
+        eng = object.__new__(R.Engine)
+        cone = R.Prim(kind, np.zeros(3), np.array([0.0, 0.0, 1.0]), 3.0, 1.0)
+        sp = R.SurfParam(cone)
+        at = lambda u, z: [(3.0 + z) * math.cos(u), (3.0 + z) * math.sin(u), z]
+        eng.topo = SimpleNamespace(vpos=np.array([at(u_top, 0.5), at(u_low, 0.0)]), v_edges={0: [0], 1: [1]}, e_faces=[[0, 1], [0, 2]])
+        eng._seam_ends, eng._seam_path, eng._ring_vertex = (0, 1), None, {}
+        loops = [SimpleNamespace(chains=[SimpleNamespace(verts=[i, i], edges=[i])]) for i in (0, 1)]
+        cv = R.CCircle(np.array([0.0, off, 0.5]), np.array([0.0, 0.0, 1.0]), np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), 3.5)
+        return eng._ring_in_line(cv, 0, sp, loops, [0]), eng
+
+    def test_the_circles_vertex_goes_over_the_others(self):
+        X, eng = self.moved(0.0066, 0.0)
+        self.assertLess(float(np.linalg.norm(X - [3.5, 0.0, 0.5])), 1e-9)
+        self.assertIn(0, eng._ring_vertex)
+
+    def test_a_circle_off_the_cones_axis(self):
+        # (a noisy mesh's: 2 microns aside, the nearest point of it is not at the other's angle)
+        X, _ = self.moved(0.0066, 0.0, off=2e-3)
+        self.assertLess(abs(math.atan2(X[1], X[0])), 1e-9)
+        self.assertLess(abs(math.hypot(X[0], X[1] - 2e-3) - 3.5), 1e-9)
+
+    def test_in_line_already(self):
+        self.assertIsNone(self.moved(0.3, 0.3)[0])
+
+
+class SheetFootPoints(unittest.TestCase):
+    """SplineSurf.uv and uv_along"""
+
+    def sheet(self, f, nu=12, nv=12):
+        ku, kv = R._bs_knots(0.0, 1.0, nu), R._bs_knots(0.0, 1.0, nv)
+        g, h = (np.array([k[i + 1: i + 4].mean() for i in range(n)]) for k, n in ((ku, nu), (kv, nv)))
+        return R.SplineSurf(np.stack(f(*np.meshgrid(g, h, indexing="ij")), axis=2), ku, kv, local=True)
+
+    def test_never_further_off_than_the_nearest_node(self):
+        # a sheet that folds over itself at one side, as one may past its face's border: Newton left it by 6 mm
+        S = self.sheet(lambda u, v: (10.0 * (u + 0.5 * v), 2.0 * v * (0.1 + u * u), 0.0 * u), 7, 7)
+        w = np.random.default_rng(0).random((3000, 2)) * 0.98 + 0.01
+        P = S.point(w[:, 0], w[:, 1])
+        node = np.array([np.linalg.norm(S._gp - p, axis=1).min() for p in P])
+        self.assertTrue((np.linalg.norm(S.point(*S.uv(P)) - P, axis=1) <= node + 1e-9).all())
+
+    def test_odd_points_found_again_in_turn(self):
+        S = self.sheet(lambda u, v: (10.0 * u ** 3, v, 0.0 * u), 12, 4)
+        P = np.c_[np.linspace(2.0, 6.0, 25), np.full(25, 0.4), np.zeros(25)]
+        u, v = S.uv(P)
+        u1, v1 = u.copy(), v.copy()
+        u1[[3, 5, 7]], v1[[3, 5, 7]] = 0.0, 1.0
+        u2, v2 = S.uv_along(P, u1, v1)
+        self.assertLess(float(np.abs(np.r_[u2 - u, v2 - v]).max()), 1e-6)
+
+
+class PoolEnds(unittest.TestCase):
+    def test_a_killed_parent_leaves_no_worker(self):
+        import subprocess, time
+        code = ("import sys, time; sys.path.insert(0, %r)\nimport refit as R\nif __name__ == '__main__':\n"
+                "    print(R._seed_pool(2).submit(R._worker_boot).result(), flush=True); time.sleep(60)\n") % os.path.dirname(os.path.abspath(R.__file__))
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "parent.py")
+            with open(f, "w") as fh:
+                fh.write(code)
+            p = subprocess.Popen([sys.executable, f], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            try:
+                pid = int(p.stdout.readline())
+            finally:
+                p.kill()
+                p.communicate()
+
+            def alive():
+                try:
+                    os.kill(pid, 0) if os.name != "nt" else subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, errors="replace", check=True).stdout.index(str(pid))
+                    return True
+                except (OSError, ValueError):
+                    return False
+            end = time.time() + 10
+            while alive() and time.time() < end:
+                time.sleep(0.2)
+            self.assertFalse(alive())
+
+
+class JoinArcEnds(unittest.TestCase):
+    def test_crossing_arcs_of_a_lens(self):
+        # two arcs r 400 and r 82 between (0, 0) and (9.6, 0), one end each 6e-4 off, the wrong way round
+        from OCP.gp import gp_Pnt, gp_Pln
+        from OCP.GC import GC_MakeArcOfCircle
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeWire, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeVertex
+        V = [BRepBuilderAPI_MakeVertex(gp_Pnt(x, 0.0, 0.0)).Vertex() for x in (0.0, 9.6)]
+        b = R.BRep_Builder()
+        for v in V:
+            b.UpdateVertex(v, 2e-2)
+        E = []
+        for h, off in ((9.6 ** 2 / 3200, 6e-4), (9.6 ** 2 / 656, 0.0)):
+            c = GC_MakeArcOfCircle(gp_Pnt(0.0, off, 0.0), gp_Pnt(4.8, h, 0.0), gp_Pnt(9.6, 0.0, 0.0)).Value()
+            E.append(BRepBuilderAPI_MakeEdge(c, V[0], V[1]).Edge())
+        w = BRepBuilderAPI_MakeWire(E[0], E[1]).Wire()
+        f = BRepBuilderAPI_MakeFace(gp_Pln(), w).Face()
+        self.assertEqual(R._join_arc_ends([f]), 2)
+        ends = []
+        for e in R.explore(f, R.TopAbs_EDGE):
+            c, t0, t1 = R.edge_curve(e)
+            ends.append([[c.Value(t).X(), c.Value(t).Y()] for t in (t0, t1)])
+        A, B = np.array(ends[0]), np.array(ends[1])
+        if np.linalg.norm(A[0] - B[0]) > 1.0:
+            B = B[::-1]
+        self.assertLess(float(np.abs(A - B).max()), 1e-7)
+        self.assertAlmostEqual(float(A[0][1] if A[0][0] < 1 else A[1][1]), 3e-4, places=6)
+
+
+
+class StlOrder(unittest.TestCase):
+    """the CAD's faces from the order of the triangles (tools/stl_order.py; the first run compiles it, a minute)"""
+
+    PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "test", "test0.stl")
+
+    def setUp(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import stl_order
+        if stl_order.nb is None:
+            self.skipTest("no numba")
+        self.so = stl_order
+        self.tris = stl_order.read(self.PATH)
+
+    def test_every_face_whole(self):
+        lab = self.so.faces(self.tris)
+        self.assertEqual(int(lab.max()) + 1, 82)
+        # (runs: a face's triangles are one after the other)
+        self.assertTrue((np.diff(lab) >= 0).all())
+
+    def test_another_order_refused(self):
+        mixed = self.tris[np.random.default_rng(0).permutation(len(self.tris))]
+        self.assertIsNone(self.so.faces(mixed))
+
+    def written_again(self, way):
+        """test0's faces, each written in another exporter's walk: 1 the flat ones in strips that stop anywhere, 2 all of
+        them in strips that turn on either side"""
+        o, lab = self.so.Order(self.tris), self.so.faces(self.tris)
+        rng, out = np.random.default_rng(1), []
+        for f in range(int(lab.max()) + 1):
+            ts = np.flatnonzero(lab == f)
+            if way == 1 and (len(ts) < 5 or not o.flat[ts].all()):
+                out += o.tri[ts].tolist()
+                continue
+            left, face = set(ts.tolist()), set(ts.tolist())
+            while left:
+                t = min(left, key=lambda x: (all(h in face for h in o.nbr[x]), rng.random() if way == 1 else x))
+                j = next((j for j in range(3) if o.nbr[t, j] not in face), 0)
+                v, odd = [int(o.tri[t, (j + i) % 3]) for i in range(3)], False
+                while True:
+                    left.discard(t)
+                    out.append(v)
+                    one, two = (next((int(h) for h in o.nbr[t] if h in left and {v[i], v[(i + 1) % 3]} <= set(o.tri[h].tolist())), None) for i in (1, 2))
+                    new = lambda h: next(k for k in o.tri[h].tolist() if k not in v)
+                    if way == 1 and rng.random() < 0.15:
+                        break
+                    if not odd and one is not None:
+                        t, v, odd = one, [v[2], v[1], new(one)], True
+                    elif odd and two is not None:
+                        t, v, odd = two, [v[0], v[2], new(two)], False
+                    elif way == 2 and one is not None:
+                        t, v, odd = one, [v[1], new(one), v[2]], False
+                    elif way == 2 and two is not None:
+                        t, v = two, [v[2], new(two), v[0]]
+                    else:
+                        break
+        return o.u[np.array(out)].astype(np.float32), lab
+
+    def test_the_other_walks(self):
+        for way, least in ((1, 75), (2, 70)):
+            tris, lab = self.written_again(way)
+            o = self.so.Order(tris)
+            self.assertEqual(o.way, 2 if way == 2 else 0)
+            got = self.so.faces(tris)
+            self.assertIsNotNone(got, f"way {way}")
+            runs = lambda l: set(np.flatnonzero(np.r_[True, l[1:] != l[:-1]]).tolist())
+            self.assertGreaterEqual(len(runs(got) & runs(lab)), least, f"way {way}")
+
+    def test_a_shallow_cylinder(self):
+        # a wall of test9, r 404.5 mm over 3 degrees, whose triangles' normals hardly tell the axis
+        tris = self.so.read(self.PATH.replace("test0", "test9"))[10924:10978]
+        row = self.so.surfaces(tris, np.zeros(len(tris), int))[0]
+        self.assertEqual(int(row[0]), 1)
+        self.assertAlmostEqual(float(row[7]), 404.5, delta=0.5)
+
+    def test_on_the_mesh_read_by_occ(self):
+        import contours as C
+        m = C.Mesh(R.Topo(R.read_input(self.PATH)[0]))
+        lab = C.file_faces(m, self.PATH)
+        self.assertEqual(len(np.unique(lab)), 82)
+        # (one of its plane faces: all its triangles in one plane)
+        k = np.argmax(np.bincount(lab, m.area * (m.N[:, 2] > 0.999), minlength=lab.max() + 1))
+        self.assertLess(np.ptp(m.cent[lab == k][:, 2]), 1e-4)
+
+    def test_only_an_stl(self):
+        import contours as C
+        self.assertIsNone(C.file_faces(None, "part.step"))
+
+
+class KnownFaces(StlOrder):
+    """the faces told by the file as refit's regions (refit.known_faces)"""
+
+    def known(self):
+        import contours as C
+        sh = R.read_input(self.PATH)[0]
+        topo = R.Topo(sh)
+        return sh, topo, *C.file_faces(C.Mesh(topo), self.PATH, surfaces=True)
+
+    test_every_face_whole = test_another_order_refused = test_on_the_mesh_read_by_occ = test_only_an_stl = None
+
+    def test_what_each_lies_on(self):
+        # test0's CAD: 40 planes, 18 cylinders and 10 cones, 14 B-splines
+        rows = self.known()[3]
+        self.assertEqual([int((rows[:, 0] == k).sum()) for k in (0, 1, 2, 3, -1)], [40, 28, 0, 0, 14])
+
+    def test_nothing_merges_across_a_border(self):
+        sh, topo, lab, rows = self.known()
+        R.HINTS, R.KNOWN = R.known_faces(topo, lab, rows), True
+        try:
+            t = R.Topo(R.phase_a(sh)[0])
+            own = R._topo_owner(t)
+            self.assertTrue((own >= 0).all())
+            A = np.bincount(own, [t.areas[i] for i in range(t.nF)], minlength=len(R.HINTS))
+            self.assertLess(float(np.abs(A - [h.areas.sum() for h in R.HINTS]).max()), 1e-4)
+        finally:
+            R.HINTS, R.KNOWN = None, False
+
+    def test_a_hand_fix_is_a_face_more(self):
+        _, topo, lab, rows = self.known()
+        a = np.argsort(-np.bincount(lab))[:2]                 # (two faces picked as one)
+        ts = np.flatnonzero(np.isin(lab, a))
+        pick = R.Hint("freeform", np.array([topo.cents[i] for i in ts]))
+        h = R.known_faces(topo, lab, rows, [pick])
+        self.assertEqual(len(h), 82 - 2 + 1)
+        self.assertEqual((h[0].kind, len(h[0].tris), h[0].row), ("freeform", len(ts), None))
+        self.assertFalse(pick.known)
+        # picked twice: the later one has the triangles, the first none
+        h = R.known_faces(topo, lab, rows, [pick, R.Hint("plane", pick.points)])
+        self.assertEqual([len(x.tris) for x in h[:2]], [0, len(ts)])
+        self.assertEqual(len(np.vstack([x.points for x in h])), topo.nF)
+        # refused: its triangles are the file's two faces again
+        h[1].result = "no surface"
+        h = R.known_faces(topo, lab, rows, [x for x in h if x.row is None][1:])
+        self.assertEqual((len(h), len(h[0].tris), h[0].result), (82 + 1, 0, "no surface"))
+        self.assertEqual(len(np.vstack([x.points for x in h])), topo.nF)
+
+
+class KnownPrim(unittest.TestCase):
+    def test_the_round_cylinder_through_a_rough_rim(self):
+        # a quarter of a cylinder r 3, one rim up to 1e-3 off it, read as a cone r 3.005
+        a = np.linspace(0.0, math.pi / 2, 13)
+        off = np.random.default_rng(3).uniform(-1e-3, 1e-3, 13) * (np.arange(13) % 3 > 0)
+        rim = lambda r, z: np.c_[r * np.cos(a), r * np.sin(a), np.full(13, z)]
+        P = np.vstack([rim(3.0, 0.0), rim(3.0 + off, 2.0)])
+        p = R._known_prim(np.array([1, 0.001, 0, 1, 0.004, 0, 0, 3.005, 0.002, 26, 8, 0, 0, 1, 0, 1.0]), P)
+        self.assertEqual((p.slope, p.r0), (0.0, 3.0))
+        self.assertLess(float(np.abs(p.dist(P)).max()), 1.5e-3)
+
+    def test_nothing_it_lies_on(self):
+        self.assertIsNone(R._known_prim(np.full(16, -1.0), np.eye(3)))
+
+    def test_a_cylinder_with_the_meshs_own_noise(self):
+        # (0.002 mm of it, vertices up to 0.007 off: past KNOWN_NEAR, a cylinder only for a mesh known to have it)
+        a, g = np.linspace(0.0, math.pi, 60), np.random.default_rng(1)
+        P = np.vstack([np.c_[3.0 * np.cos(a), 3.0 * np.sin(a), np.full(60, z)] for z in (0.0, 2.0)])
+        P = P + g.normal(0.0, 2e-3, P.shape)
+        row = np.array([1, 0.001, 0, 1, 0.004, 0, 0, 3.005, 0.002, 120, 8, 0, 0, 1, 0, 1.0])
+        old, R.MESH_ERR = R.MESH_ERR, 2e-3
+        try:
+            p = R._known_prim(row, P)
+        finally:
+            R.MESH_ERR = old
+        self.assertEqual(p.slope, 0.0)
+        self.assertLess(abs(p.r0 - 3.0), 2e-3)
+
+
+class FitSheet(unittest.TestCase):
+    def fit(self, P, T, **k):
+        c, n = P[T].mean(axis=1), np.cross(P[T[:, 1]] - P[T[:, 0]], P[T[:, 2]] - P[T[:, 0]])
+        pr = R.fit_sheet(P, T, 1e-3, c, 0.05, **k)
+        self.assertIsNotNone(pr)
+        self.assertLess(float(np.abs(pr.dist(P)).max()), 1e-3)
+        self.assertGreater(float(((pr.normal_at(c) * n).sum(axis=1) / np.linalg.norm(n, axis=1)).min()), 0.9)
+        return pr
+
+    def grid(self, X, keep=lambda i, j: True):
+        """the points X (n x m x 3) as quads cut in two"""
+        n, m = X.shape[:2]
+        T = [t for i in range(n - 1) for j in range(m - 1) if keep(i, j) for a in [i * m + j] for t in ((a, a + m, a + m + 1), (a, a + m + 1, a + 1))]
+        u, T = np.unique(T, return_inverse=True)
+        return X.reshape(-1, 3)[u], T.reshape(-1, 3)
+
+    def test_a_saddle_with_a_hole_is_one_sheet(self):
+        x, y = np.meshgrid(np.linspace(-5, 5, 16), np.linspace(-5, 5, 16), indexing="ij")
+        pr = self.fit(*self.grid(np.stack([x, y, 0.02 * (x ** 2 - y ** 2)], axis=2), lambda i, j: not (5 <= i < 9 and 6 <= j < 10)))
+        Q = np.random.default_rng(1).uniform(-4.9, 4.9, (50, 2))
+        Q = Q[np.abs(Q).max(axis=1) > 2.5]
+        self.assertLess(float(np.abs(pr.dist(np.c_[Q, 0.02 * (Q[:, 0] ** 2 - Q[:, 1] ** 2)])).max()), 2e-3)
+
+    def test_a_thread_turn_after_turn(self):
+        # three turns of a flank: laid flat it covers itself
+        t, r = np.meshgrid(np.linspace(0.0, 6 * math.pi, 109), np.linspace(4.0, 5.0, 5), indexing="ij")
+        self.fit(*self.grid(np.stack([r * np.cos(t), r * np.sin(t), 1.5 * t / (2 * math.pi) + 0.3 * (r - 4.0)], axis=2)))
+
+    def test_rim_points_on_the_circle_through_the_rim(self):
+        a = np.linspace(0.0, 1.2, 7)
+        P = np.c_[5 * np.cos(a), 5 * np.sin(a), np.zeros(7)]
+        ea, eb, t, X, chain = R._rim_points(P, [(list(range(7)), False, R.Prim(R.PLANE, np.zeros(3), np.array([0.0, 0.0, 1.0])))], 1e-3)
+        self.assertEqual((len(X), ea.tolist()[:4], eb.tolist()[:4]), (18, [0, 0, 0, 1], [1, 1, 1, 2]))
+        self.assertLess(float(np.abs(np.linalg.norm(X, axis=1) - 5.0).max()), 1e-9)
+
+
+class SeamPath(unittest.TestCase):
+    def test_not_through_a_rim(self):
+        # 0 and 1 on one rim, 2 on the other: from 0 the way is by 1
+        eng = object.__new__(R.Engine)
+        eng.topo = SimpleNamespace(vpos=np.array([[1.0, 0, 0], [math.cos(0.2), math.sin(0.2), 0], [math.cos(0.3), math.sin(0.3), 1.0]]),
+                                   e_verts=[(0, 1), (1, 2)], e_faces=[(0, 1), (0, 1)], f_edges=[[0, 1], [0, 1]])
+        eng._rset, eng._rf = {0, 1}, [0, 1]
+        sp = SimpleNamespace(uv=lambda P: (np.arctan2(P[:, 1], P[:, 0]), P[:, 2]))
+        self.assertEqual(eng._seam_path_search({0}, {2}, sp, 1.0)[2], [(0, True), (1, True)])
+        self.assertIsNone(eng._seam_path_search({0}, {2}, sp, 1.0, avoid={0, 1, 2}))
+        self.assertEqual(eng._seam_path_search({0, 1}, {2}, sp, 1.0, avoid={0, 1, 2})[:2], (1, 2))
+
+
+class StepWriting(unittest.TestCase):
+    def test_a_part_with_a_cavity_without_its_pcurves(self):
+        # a torus hollow inside: the writer finds no outer shell, and writes nothing
+        from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeTorus
+        part = BRepAlgoAPI_Cut(BRepPrimAPI_MakeTorus(20.0, 6.0).Shape(), BRepPrimAPI_MakeTorus(20.0, 3.0).Shape()).Shape()
+        self.assertEqual((R._outer_shell(part), R._outer_shell(R._without_pcurves(part, set()))), (0, -1))
+        with tempfile.TemporaryDirectory() as d:
+            R.write_step(R._strip_pcurves(part, set()), os.path.join(d, "a.step"), pcurves=True)
+            back, _ = R.read_step(os.path.join(d, "a.step"))
+        self.assertEqual((R.count_sub(back, R.TopAbs_FACE), R.count_sub(back, R.TopAbs_SHELL)), (2, 2))
+
+
+class Slivers(unittest.TestCase):
+    """faces thinner than the tolerance that the STEP breaks (_flat_slivers), and the turns of _arcs_saved"""
+
+    TOL = 1e-3
+
+    def plate(self):
+        # 10 x 10 and half a tolerance thick: four sides thinner than it, two broad faces
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+        part = BRepPrimAPI_MakeBox(10.0, 10.0, 0.5 * self.TOL).Shape()
+        faces = [R.td_Face(f) for f in R.explore(part, R.TopAbs_FACE)]
+        return part, [f for f in faces if R._thinner(f, self.TOL)], [f for f in faces if not R._thinner(f, self.TOL)]
+
+    def broken(self, P):
+        # the face through these four corners, crossing itself
+        from OCP.gp import gp_Pnt
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakePolygon, BRepBuilderAPI_MakeFace
+        w = BRepBuilderAPI_MakePolygon()
+        for k in (0, 1, 2, 3):
+            w.Add(gp_Pnt(*map(float, P[k])))
+        w.Close()
+        f = BRepBuilderAPI_MakeFace(w.Wire(), True).Face()
+        self.assertFalse(R.is_valid(f))
+        return f
+
+    def turns(self, part, back, path=""):
+        """what _arcs_saved gives for a part whose file always comes back as `back`, and how many times it made it"""
+        n = []
+        arcs, save, unfold = R._arcs, R._save, R._unfold_slivers
+        R._arcs, R._save, R._unfold_slivers = lambda s, a, skip=(): s, lambda *a: n.append(1) or back, lambda s, a, tol: s
+        try:
+            out = R._arcs_saved(part, SimpleNamespace(tol=self.TOL, no_arcs=False), path, None, None, [])
+        finally:
+            R._arcs, R._save, R._unfold_slivers = arcs, save, unfold
+        return out, len(n)
+
+    def test_thin_sides_flat_again(self):
+        part, thin, broad = self.plate()
+        self.assertEqual((len(thin), len(broad)), (4, 2))
+        new, n = R._flat_slivers(part, [R.face_vertices(f) for f in thin], self.TOL)
+        self.assertEqual((n, R.count_sub(new, R.TopAbs_FACE), R.is_valid(new), R.count_free_edges(new)), (4, 10, True, 0))
+        self.assertAlmostEqual(R.shape_volume(new), R.shape_volume(part), places=9)
+        self.assertEqual(R._flat_slivers(part, [R.face_vertices(f) for f in broad], self.TOL)[1], 0)
+
+    def test_a_polygon_that_crosses_itself(self):
+        # two rims a hair apart, at x = 3 the lower one above the other
+        x = np.arange(6.0)
+        P = np.vstack([np.c_[x, np.full(6, -1e-2)], np.c_[x[::-1], np.full(6, 1e-2)]])
+        P[3, 1], P[8, 1] = 2e-2, -2e-2
+        cut = R._flat_cut(np.c_[P, np.zeros(12)], P)
+        used = {}
+        for t in cut:
+            for a, b in ((t[0], t[1]), (t[1], t[2]), (t[0], t[2])):
+                used[frozenset((a, b))] = used.get(frozenset((a, b)), 0) + 1
+        self.assertEqual(len(cut), 10)
+        self.assertTrue(all(n == (1 if max(e) - min(e) in (1, 11) else 2) for e, n in used.items()))
+
+    def test_never_the_same_turn_twice(self):
+        # a broad face broken whatever is done: the arcs once more without its border's, no more, and that file kept
+        part = self.plate()[0]
+        back = self.broken([(0, 0, 0), (10, 0, 0), (10, 10, 0), (4, -3, 0)])
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.step")
+            with open(path, "w") as fh:
+                fh.write("the file")
+            self.assertEqual(self.turns(part, back, path), (None, 2))
+            self.assertTrue(os.path.isfile(os.path.join(d, "a_known.step")))
+
+    def test_slivers_alone_dont_lose_the_part(self):
+        # a sliver that stays broken as flat triangles too: the part is kept
+        part, thin, _ = self.plate()
+        P = R.face_vertices(thin[0])
+        a = P[0]
+        far = max(P, key=lambda q: float(np.linalg.norm(q - a)))
+        b, d = [q for q in P if not np.allclose(q, a) and not np.allclose(q, far)]
+        out, n = self.turns(part, self.broken([a, far, b, d]))
+        self.assertEqual((R.count_sub(out, R.TopAbs_FACE), n), (7, 2))
+
+
+class SecondC(unittest.TestCase):
+    """the default sequence's second Phase C, only after a first one that refused regions (_convert_all)"""
+
+    def ran(self, refused, *flags, known=False):
+        out = []
+
+        def phase_a(shape, *a, **k):
+            out.append("A")
+            return shape, {}, {}
+
+        def run_phase(shape, which, *a, **k):
+            out.append(which)
+            return R.PhaseResult(shape, n_fail=refused.get(which, 0))
+
+        args = R.parse_args(["part.stl", *flags])
+        seq = list(getattr(args, "sequence", None) or R.DEFAULT_SEQUENCE)
+        if known:
+            seq.insert(1, ("K", None))
+        old = R.phase_a, R.run_phase, R.collapse_spikes
+        R.phase_a, R.run_phase, R.collapse_spikes = phase_a, run_phase, lambda s: (s, 0)
+        try:
+            R._convert_all("part", args, seq, {}, "part", False, [], arcs=False)
+        finally:
+            R.phase_a, R.run_phase, R.collapse_spikes = old
+        return "".join(out)
+
+    def test_only_where_the_first_refused(self):
+        self.assertEqual(self.ran({}), "ACA")
+        self.assertEqual(self.ran({"C": 2}), "ACACA")               # (once, though the second refuses too)
+        self.assertEqual(self.ran({"K": 1}, known=True), "AKCA")
+        self.assertEqual(self.ran({"C": 1}, known=True), "AKCACA")
+
+    def test_a_sequence_written_runs_as_written(self):
+        self.assertEqual(self.ran({"C": 2}, "-a", "-c", "-a", "0.005"), "ACA")
 
 
 if __name__ == "__main__":
