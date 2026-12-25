@@ -262,7 +262,8 @@ def step_payload(path):
         for i in range(1, nf + 1):
             f = R.td_Face(fmap.FindKey(i))
             kind, params = _surface_info(R, f)
-            n_edges = len(R.explore(f, R.TopAbs_EDGE))
+            f_edges = R.explore(f, R.TopAbs_EDGE)
+            n_edges = len(f_edges)
             n_wires = len(R.explore(f, R.TopAbs_WIRE))
             loc = R.TopLoc_Location()
             tri = R.bt_Triangulation(f, loc)
@@ -278,8 +279,10 @@ def step_payload(path):
             if len(T):
                 A, B, C = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
                 area = float(0.5 * np.linalg.norm(np.cross(B - A, C - A), axis=1).sum())
-            # a planar triangle with a single wire is a facet left from the mesh
-            facet = kind == "plane" and n_edges == 3 and n_wires == 1
+            # a planar triangle with a single wire and straight sides is a facet
+            # left from the mesh (a curved side: a face of the CAD, test15)
+            facet = (kind == "plane" and n_edges == 3 and n_wires == 1
+                     and all(CURVE_NAMES.get(_enum_name(R.BRepAdaptor_Curve(R.td_Edge(e)).GetType())) == "line" for e in f_edges))
             faces.append({
                 "type": kind, "p": {k: (round(v, 6) if isinstance(v, float) else v) for k, v in params.items()},
                 "area": area, "edges": n_edges, "wires": n_wires, "facet": facet,
