@@ -150,7 +150,8 @@ are reported but left in.
   where the CAD approximated its edges: a cylinder rather than a cone whose taper is the rims' noise,
   at the round radius that holds the vertices as well. Any other face is one B-spline sheet over its own
   triangles, holes and all (`fit_sheet`: laid out on its mean plane, by the screw that sweeps a
-  thread, conformally or on a rectangle, fitted by least squares on ever finer grids); the curves of its border
+  thread, conformally, on a rectangle, or by the screw less the drift of its profile, for a fillet along a
+  spiral (`test21`: one in 69 pieces → 1, the part 645 → 574 faces), fitted by least squares on ever finer grids); the curves of its border
   between the vertices are data too, the same ones for the face across, so that its edges come out as
   curves, and so are the long sides of its triangles where it would leave them (a fillet of `test15`, 22 mm
   long, 0.14 → 0.014 mm). A face refused on its quadric, or on such a sheet, is tried once more on one held

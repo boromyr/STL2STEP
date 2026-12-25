@@ -7178,12 +7178,12 @@ def _rect_uv(P: np.ndarray, T: np.ndarray, loop: List[int], holes: List[List[int
     return UV[:n0] if np.all(np.isfinite(UV)) else None
 
 
-def _screw_uv(P: np.ndarray, T: np.ndarray, FN: np.ndarray, A: np.ndarray) -> Optional[np.ndarray]:
+def _screw_uv(P: np.ndarray, T: np.ndarray, FN: np.ndarray, A: np.ndarray, drift: bool = False) -> Optional[np.ndarray]:
     """
     A face swept by a screw - a thread's flank, turn after turn, that every flat layout lays over itself - by the angle
     about its axis, followed from vertex to vertex, and the way along its profile; None for any other. (Its facets'
     normals are a chord's step off: a residual of 0.01-0.02 on test14's and test20's threads, the next motion's 3 to 30
-    times that.)
+    times that.) drift: the profile moves steadily as it turns, and the way along it is told without that.
     """
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import breadth_first_order
@@ -7213,6 +7213,9 @@ def _screw_uv(P: np.ndarray, T: np.ndarray, FN: np.ndarray, A: np.ndarray) -> Op
         return None
     K = np.c_[rho, t - h * th]
     K = K - K.mean(axis=0)
+    if drift:
+        x = th - th.mean()
+        K = K - np.outer(x, x @ K / (x @ x))
     return np.c_[th * math.hypot(float(rho.mean()), h), K @ np.linalg.svd(K, full_matrices=False)[2][0]]
 
 
@@ -7292,6 +7295,9 @@ def fit_sheet(P: np.ndarray, T: np.ndarray, tol: float, check: np.ndarray, check
         j = int(np.argmax(per))
         if all(x < 0.6 * per[j] for i, x in enumerate(per) if i != j):  # (a ring's two rims are as long: it goes round)
             lay.append(lambda: _rect_uv(P, T, loops[j], [l for i, l in enumerate(loops) if i != j]))
+    # (⚠️ a fillet 1 mm wide along a spiral, 21 mm of radius down to 19 in a turn: the way along its profile followed the
+    # radius and folded 4% of it over, no other layout held 130 mm of it, and test21's one face came out in 69)
+    lay.append(lambda: _screw_uv(P, T, FN, A, drift=True))
     Q = P[T].mean(axis=1)
     for fn in lay:
         UV = fn()

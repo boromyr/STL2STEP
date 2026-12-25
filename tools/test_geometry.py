@@ -568,6 +568,12 @@ class FitSheet(unittest.TestCase):
         t, r = np.meshgrid(np.linspace(0.0, 6 * math.pi, 109), np.linspace(4.0, 5.0, 5), indexing="ij")
         self.fit(*self.grid(np.stack([r * np.cos(t), r * np.sin(t), 1.5 * t / (2 * math.pi) + 0.3 * (r - 4.0)], axis=2)))
 
+    def test_a_fillet_along_a_spiral(self):
+        # (test21's: a round 1 mm wide, its radius from 21 to 19 in a turn: the profile's way followed the spiral and folded)
+        t, g = np.meshgrid(np.linspace(0.0, 6.6, 220), np.linspace(-0.6, 0.9, 13), indexing="ij")
+        r = 21.0 - 0.3 * t - 0.7 * np.cos(g)
+        self.fit(*self.grid(np.stack([r * np.cos(t), r * np.sin(t), 0.4 * t + 0.7 * np.sin(g)], axis=2)))
+
     def test_rim_points_on_the_circle_through_the_rim(self):
         a = np.linspace(0.0, 1.2, 7)
         P = np.c_[5 * np.cos(a), 5 * np.sin(a), np.zeros(7)]
