@@ -1527,6 +1527,8 @@ def ensure_solid(shape):
 
 # Mesh pre-check / repair settings (set by main from the command line).
 MESH_REPAIR = True  # repair the defects that would break the conversion
+NEEDLE = 1.1e-7  # sine of a triangle's second corner under which MakeShapeOnMesh drops it (measured: 1e-7, at any size)
+TOUCH_GAP = 1e-4  # touching bodies: a gap between them up to this many diagonals of the mesh is none (_weld)
 MESH_CLOSE_HOLES = 10  # close holes up to this many boundary edges (0 = none)
 # The input mesh's chord sag, measured on its exact regions by the first
 # curved phase (_measure_mesh_sag); None until then, or with too few of them.
@@ -1865,7 +1867,9 @@ def _needles(P, T):
     cr = np.linalg.norm(np.cross(B - A, C - A), axis=1)
     L2 = np.max(np.stack([((B - A) ** 2).sum(1), ((C - B) ** 2).sum(1), ((A - C) ** 2).sum(1)], 1), axis=1)
     distinct = (T[:, 0] != T[:, 1]) & (T[:, 1] != T[:, 2]) & (T[:, 0] != T[:, 2])
-    return np.nonzero(distinct & (cr <= 1e-12 * np.maximum(L2, 1e-300)))[0]
+    # (or not quite, but MakeShapeOnMesh drops them just the same: shovel4 had three, 1e-8 to 1e-7 mm high)
+    d1 = np.linalg.norm(B - A, axis=1) * np.linalg.norm(C - B, axis=1)
+    return np.nonzero(distinct & ((cr <= 1e-12 * np.maximum(L2, 1e-300)) | (cr <= NEEDLE * d1)))[0]
 
 
 def _flip_needles(P, T):
@@ -1960,6 +1964,431 @@ def _cancel_folds(T):
     return T, n0 - len(T)
 
 
+def _touching(T) -> bool:
+    """An edge with four triangles or more: bodies that touch."""
+    E = np.sort(T[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    return bool(len(T)) and bool((np.unique(E, axis=0, return_counts=True)[1] >= 4).any())
+
+
+def _touch_gap(P, T) -> float:
+    """How far apart two touching bodies may be: TOUCH_GAP diagonals, never past the mesh's shortest side."""
+    E = T[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+    short = float(np.linalg.norm(P[E[:, 1]] - P[E[:, 0]], axis=1).min())
+    return max(coord_eps(float(np.abs(P).max())), min(TOUCH_GAP * float(np.linalg.norm(np.ptp(P, axis=0))), 0.99 * short))
+
+
+def _weld(P, T):
+    """
+    In a mesh of touching bodies (any other stays as it is), vertices a rounding apart made one, then those nearer
+    than TOUCH_GAP diagonals: (P, T, vertices gone). shovel4 has 23 pairs 1e-6 mm apart, the walls between its ribs
+    touching along half their rim, and a few at 0.015, the corners of its borders: a void that thick in the solid.
+    SketchUp itself takes two points within 0.025 mm for one. Never two ends of a side, nor farther than the shortest
+    side is long: details that fine are the part's (test20 has sides of 2e-5).
+    """
+    if not _touching(T):
+        return P, T, 0
+    from scipy.spatial import cKDTree
+
+    n, gone = len(P), 0
+    for wide in (False, True):
+        gap = _touch_gap(P, T) if wide else coord_eps(float(np.abs(P).max()))
+        E = np.sort(T[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+        ids = np.unique(T)
+        q = np.sort(ids[cKDTree(P[ids]).query_pairs(gap, output_type="ndarray")], axis=1)
+        q = q[~np.isin(q[:, 0] * n + q[:, 1], E[:, 0] * n + E[:, 1])]
+        to = np.arange(n)
+        for a, b in q[np.lexsort((q[:, 1], q[:, 0]))].tolist():
+            to[to == to[b]] = to[a]
+        T = to[T]
+        # (a triangle with two corners now one: the sides left are each other's reverse)
+        T = T[(T[:, 0] != T[:, 1]) & (T[:, 1] != T[:, 2]) & (T[:, 2] != T[:, 0])]
+        gone += int((to != np.arange(n)).sum())
+    return P, T, gone
+
+
+def _split_sides(T, split):
+    """The triangles (lists) with a directed side in split fanned from the opposite corner to its vertices, one side each."""
+    new = []
+    for t in T:
+        a, b, c = t
+        for x, y, z in ((a, b, c), (b, c, a), (c, a, b)):
+            if (x, y) in split:
+                ch = [x] + split[(x, y)] + [y]
+                new.extend([p, q, z] for p, q in zip(ch[:-1], ch[1:]))
+                break
+        else:
+            new.append(t)
+    return new
+
+
+def _match_touching(P, T):
+    """
+    In a mesh of touching bodies, every side with a vertex on it split there, both its triangles: (triangles, sides split).
+    ⚠️ THE TWO SIDES OF A WALL NEEDN'T HAVE THE SAME VERTICES. The rim of shovel4's blade is one rectangle 90 mm long
+    against eleven strips: no side in common, the wall between them stayed in the solid (570 mm2 of them), and the
+    faces lying on it, merged, were invalid: 7,433 faces after Phase A where 4,051 are. No vertex moves.
+    """
+    if not _touching(T):
+        return T, 0
+    from scipy.spatial import cKDTree
+
+    n, T0, total = len(P), T, 0
+    eps = coord_eps(float(np.abs(P).max()))
+    seen = np.zeros(0, np.int64)
+    for _ in range(20):
+        E = np.unique(np.sort(T[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1), axis=0)
+        key = E[:, 0] * n + E[:, 1]
+        E = E[~np.isin(key, seen)]
+        seen = key
+        # (a side of a triangle no higher than the tolerance is left alone: its own third corner lies on it)
+        V = P[T]
+        cr = np.linalg.norm(np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0]), axis=1)
+        low = np.concatenate([np.sort(T[cr <= 2.0 * eps * np.linalg.norm(V[:, b] - V[:, a], axis=1)][:, [a, b]], axis=1) for a, b in ((0, 1), (1, 2), (2, 0))])
+        E = E[~np.isin(E[:, 0] * n + E[:, 1], low[:, 0] * n + low[:, 1])]
+        ids = np.unique(T)
+        tree, on = cKDTree(P[ids]), []
+        for k in range(0, len(E), 2000):
+            e = E[k : k + 2000]
+            A, D = P[e[:, 0]], P[e[:, 1]] - P[e[:, 0]]
+            L = np.linalg.norm(D, axis=1)
+            near = tree.query_ball_point(A + 0.5 * D, 0.5 * L)
+            i = np.repeat(np.arange(len(e)), [len(c) for c in near])
+            v = ids[np.concatenate([np.asarray(c, int) for c in near])]
+            w = P[v] - A[i]
+            t = np.einsum("ij,ij->i", w, D[i]) / L[i]
+            h = np.linalg.norm(w - (t / L[i])[:, None] * D[i], axis=1)
+            m = (h <= eps) & (t > eps) & (t < L[i] - eps)
+            on += zip((i[m] + k).tolist(), t[m].tolist(), v[m].tolist())
+        if not on:
+            break
+        split = {}
+        for i, _, v in sorted(on):
+            split.setdefault((int(E[i, 0]), int(E[i, 1])), []).append(v)
+        total += len(split)
+        T = np.array(_split_sides(T.tolist(), {**split, **{(b, a): vs[::-1] for (a, b), vs in split.items()}}), dtype=np.int64)
+        seen = seen[~np.isin(seen, [a * n + b for a, b in split])]
+    return (T, total) if _open_edges(T) <= _open_edges(T0) else (T0, 0)
+
+
+def _overlap_area(A, B) -> Tuple[float, float]:
+    """(area, perimeter) of what two triangles of the plane, corners (3, 2) either way round, have in common."""
+    q = A
+    if (B[1, 0] - B[0, 0]) * (B[2, 1] - B[0, 1]) < (B[1, 1] - B[0, 1]) * (B[2, 0] - B[0, 0]):
+        B = B[::-1]
+    for k in range(3):
+        a, e = B[k], B[(k + 1) % 3] - B[k]
+        d = e[0] * (q[:, 1] - a[1]) - e[1] * (q[:, 0] - a[0])
+        r = []
+        for i in range(len(q)):
+            j = (i + 1) % len(q)
+            if d[i] >= 0.0:
+                r.append(q[i])
+            if (d[i] >= 0.0) != (d[j] >= 0.0):
+                r.append(q[i] + (q[j] - q[i]) * d[i] / (d[i] - d[j]))
+        if len(r) < 3:
+            return 0.0, 0.0
+        q = np.array(r)
+    n = np.roll(q, -1, axis=0)
+    return 0.5 * abs(float((q[:, 0] * n[:, 1] - q[:, 1] * n[:, 0]).sum())), float(np.linalg.norm(n - q, axis=1).sum())
+
+
+def _fill_loops(X, edges, left_first: bool = True):
+    """
+    The triangles between the directed edges (pairs of rows of X, (n, 2)), no new point: turning left where the edges go
+    round to the left, right where to the right. None if they cross, or don't close round regions covered once.
+    """
+    E = np.array(edges)
+    if len(set(edges)) < len(edges) or sorted(E[:, 0].tolist()) != sorted(E[:, 1].tolist()):
+        return None
+    A, D = X[E[:, 0]], X[E[:, 1]] - X[E[:, 0]]
+
+    def cr(a, b):
+        return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+    side = cr(D[:, None], X[E[:, 0]][None] - A[:, None]) * cr(D[:, None], X[E[:, 1]][None] - A[:, None])
+    apart = (E[:, None, :, None] != E[None, :, None, :]).all(axis=(2, 3))
+    if ((side < 0.0) & (side.T < 0.0) & apart).any():
+        return None
+    outs: Dict[int, List[int]] = defaultdict(list)
+    for x, y in sorted(edges):
+        outs[x].append(y)
+
+    def onward(x, y):
+        """(where a vertex is passed twice, the sharpest turn to one side: the loops touch there, they don't cross)"""
+        b = math.atan2(*(X[x] - X[y])[::-1])
+        turn = [(b - math.atan2(*(X[z] - X[y])[::-1])) * (1 if left_first else -1) % (2.0 * math.pi) for z in outs[y]]
+        return outs[y].pop(int(np.argmin(turn)))
+
+    loops, twice = [], any(len(v) > 1 for v in outs.values())
+    for x in sorted(outs):
+        while outs[x]:
+            lp = [x, outs[x].pop(0)]
+            while len(lp) > 1:
+                k = lp.index(lp[-1])
+                if k < len(lp) - 1:  # (back where it was: a loop of its own)
+                    loops.append(lp[k:-1])
+                    lp = lp[: k + 1]
+                if len(lp) > 1:
+                    lp.append(onward(lp[-2], lp[-1]))
+
+    def area(lp):
+        q = X[lp]
+        return 0.5 * float(cr(q, np.roll(q, -1, axis=0)).sum())
+
+    def inside(pt, lp):
+        a, b = X[lp], X[np.roll(lp, -1)]
+        m = (a[:, 1] > pt[1]) != (b[:, 1] > pt[1])
+        return bool((pt[0] < a[m, 0] + (pt[1] - a[m, 1]) * (b[m, 0] - a[m, 0]) / (b[m, 1] - a[m, 1])).sum() % 2)
+
+    def again():
+        return _fill_loops(X, edges, False) if left_first and twice else None
+
+    sg = [1 if area(lp) > 0.0 else -1 for lp in loops]
+    around = [[j for j, o in enumerate(loops) if j != i and inside(0.5 * (X[lp[0]] + X[lp[1]]), o)] for i, lp in enumerate(loops)]
+    out = []
+    for i, lp in enumerate(loops):
+        w = sum(sg[j] for j in around[i])
+        if abs(w) > 1 or abs(w + sg[i]) > 1:
+            return again()
+        if w:
+            continue  # (a hole, cut with the loop round it)
+        holes = [loops[j] for j in range(len(loops)) if i in around[j] and len(around[j]) == len(around[i]) + 1]
+        q = lp[:: sg[i]]
+        whole = abs(area(lp)) - sum(abs(area(h)) for h in holes)
+        # each hole joined by a cut to the nearest corner that sees it
+        for h in sorted((h[:: sg[i]] for h in holes), key=lambda h: -float(X[h][:, 0].max())):
+            rest = [e for o in [q] + [g[:: sg[i]] for g in holes] for e in zip(o, o[1:] + o[:1])]
+            a, b = X[[e[0] for e in rest]], X[[e[1] for e in rest]]
+            d = np.linalg.norm(X[q][:, None] - X[h][None], axis=2)
+            for k in np.argsort(d, axis=None).tolist():
+                m, n = divmod(k, len(h))
+                u, v = X[q[m]], X[h[n]]
+                s1, s2 = cr(v - u, a - u), cr(v - u, b - u)
+                s3, s4 = cr(b - a, u - a), cr(b - a, v - a)
+                if q[m] == h[n]:  # (they touch)
+                    q = q[: m + 1] + h[n + 1 :] + h[: n + 1] + q[m + 1 :]
+                    break
+                if not ((s1 * s2 < 0.0) & (s3 * s4 < 0.0)).any():
+                    q = q[: m + 1] + h[n:] + h[: n + 1] + q[m:]
+                    break
+            else:
+                return again()
+        # the ears, the best shaped first
+        T, sum_ = [], 0.0
+
+        def ear(k):
+            a, b, c = X[q[k - 1]], X[q[k]], X[q[(k + 1) % len(q)]]
+            ar = float(cr(b - a, c - a))
+            far = max(float((b - a) @ (b - a)), float((c - b) @ (c - b)), float((a - c) @ (a - c)))
+            if ar <= 1e-9 * far:
+                return -1.0
+            o = X[[v for v in q if v not in (q[k - 1], q[k], q[(k + 1) % len(q)])]]
+            if len(o) and ((cr(b - a, o - a) >= 0.0) & (cr(c - b, o - b) >= 0.0) & (cr(a - c, o - c) >= 0.0)).any():
+                return -1.0
+            return ar / far
+
+        while len(q) > 2:
+            got = [ear(k) for k in range(len(q))]
+            k = int(np.argmax(got))
+            if got[k] < 0.0:
+                return again()
+            t = [q[k - 1], q[k], q[(k + 1) % len(q)]]
+            sum_ += 0.5 * float(cr(X[t[1]] - X[t[0]], X[t[2]] - X[t[0]]))
+            T.append(t[:: sg[i]])
+            del q[k]
+        if abs(sum_ - whole) > 1e-6 * whole:
+            return again()
+        out += T
+    return out
+
+
+def _drop_flat_walls(P, T):
+    """
+    In a mesh of touching bodies, two faces resting on each other, however each is cut in triangles: both go, and what one
+    has past the other is cut anew between the vertices there are: (triangles, triangles of the walls).
+    ⚠️ THE TWO SIDES OF A WALL CROSS. _match_touching and _part_touching want the same rims, a rounding apart: the bottom
+    of shovel4's tray walls, 209 mm2, is on the top of its blade with one rim in common and the other in the middle of
+    it, 6 microns off. It stayed, a slit under the two round corners at the back, and those came out in 11 flats each,
+    the exact cylinder refused. The rim of what goes is the rim of what comes: the mesh is as closed as it was.
+    """
+    if not _touching(T):
+        return T, 0
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+
+    gap, eps = _touch_gap(P, T), coord_eps(float(np.abs(P).max()))
+    V = P[T] - P.mean(axis=0)
+    N = np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0])
+    A2 = np.linalg.norm(N, axis=1)
+    L = np.linalg.norm(np.roll(V, -1, axis=1) - V, axis=2).max(axis=1)
+    ok = np.flatnonzero(A2 > 2.0 * eps * L)
+    N = N / np.maximum(A2, 1e-300)[:, None]
+    # (a strip as thin as the gap may lean any way: its heights decide)
+    lo, hi = V.min(axis=1) - gap, V.max(axis=1) + gap
+    near = cKDTree(N[ok]).query_ball_point(-N[ok], 0.12)
+    I, J = [], []
+    for a, c in zip(ok.tolist(), near):
+        b = ok[np.asarray(c, int)]
+        b = b[b > a]
+        b = b[((lo[b] <= hi[a]) & (hi[b] >= lo[a])).all(axis=1)]
+        b = b[(np.abs((V[b] - V[a, 0]) @ N[a]).max(axis=1) <= gap) | (np.abs(np.einsum("ijk,ik->ij", V[a][None] - V[b, :1], N[b])).max(axis=1) <= gap)]
+        for k in b.tolist():
+            n = N[a] if A2[a] >= A2[k] else N[k]
+            e1 = np.cross(n, [1.0, 0.0, 0.0] if abs(n[0]) < 0.9 else [0.0, 1.0, 0.0])
+            e1 /= np.linalg.norm(e1)
+            F = np.c_[e1, np.cross(n, e1)]
+            if float(np.abs((np.vstack([V[a], V[k]]) - V[a if A2[a] >= A2[k] else k, 0]) @ n).max()) > gap:
+                continue
+            s, per = _overlap_area(V[a] @ F, V[k] @ F)
+            if s > max(1e-3 * 0.5 * min(A2[a], A2[k]), eps * per):
+                I.append(a)
+                J.append(k)
+    if not I:
+        return T, 0
+    lab = connected_components(coo_matrix((np.ones(len(I)), (I, J)), shape=(len(T),) * 2), directed=False)[1]
+    keep, new, gone = np.ones(len(T), bool), [], 0
+    for l in np.unique(lab[I]):
+        m = np.flatnonzero(lab == l)
+        n = N[m[int(np.argmax(A2[m]))]]
+        e1 = np.cross(n, [1.0, 0.0, 0.0] if abs(n[0]) < 0.9 else [0.0, 1.0, 0.0])
+        e1 /= np.linalg.norm(e1)
+        cnt: Dict[Tuple[int, int], int] = {}
+        for t in T[m].tolist():
+            for x, y in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+                if cnt.get((y, x), 0):
+                    cnt[(y, x)] -= 1
+                else:
+                    cnt[(x, y)] = cnt.get((x, y), 0) + 1
+        rim = [e for e, c in cnt.items() for _ in range(c)]
+        ids = sorted({v for e in rim for v in e})
+        at = {v: k for k, v in enumerate(ids)}
+        X = (P[ids] - P[ids[0]]) @ np.c_[e1, np.cross(n, e1)] if ids else np.zeros((0, 2))
+        got = _fill_loops(X, [(at[a], at[b]) for a, b in rim]) if rim else []
+        Log.debug(f"  wall between touching bodies: {len(m)} triangles, rim {len(rim)} sides -> {None if got is None else len(got)} triangles")
+        if got is None:
+            continue
+        keep[m] = False
+        new += [[ids[v] for v in t] for t in got]
+        gone += len(m) - len(got)
+    if keep.all():
+        return T, 0
+    T2 = np.vstack([T[keep], np.array(new, dtype=np.int64).reshape(-1, 3)])
+    return (T2, gone) if _open_edges(T2) <= _open_edges(T) else (T, 0)
+
+
+def _part_touching(P, T):
+    """
+    Bodies that touch, put right where more than two triangles share an edge: (P, T, triangles removed, edges parted).
+    ⚠️ ONE OF TWO COINCIDENT TRIANGLES IS A HOLE. A SketchUp model (shovel4) is closed, every edge with two triangles or
+    four, its parts resting on each other: "duplicates removed" kept one triangle of each wall between them, the split
+    of the edges left 162 open, and every region at one was refused. Around such an edge the two triangles lying on each
+    other, opposite, are joined to each other, the rest by the wedges of solid between them; corners stay together only
+    across joined sides. A wall inside the solid comes off as a shell of no volume, however its two sides are
+    triangulated, and goes whole; bodies touching along an edge come apart. No vertex moves. An edge that can't be
+    paired (a side missing) is left as it was, for MeshLab.
+    """
+    n = len(T)
+    E = np.sort(T[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)  # side j of triangle i: 3 * i + j
+    if not n or (E[:, 0] == E[:, 1]).any():
+        return P, T, 0, 0
+    _, inv, cnt = np.unique(E, axis=0, return_inverse=True, return_counts=True)
+    inv = np.asarray(inv).ravel()
+    many = np.flatnonzero(cnt > 2)
+    if not len(many):
+        return P, T, 0, 0
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    def groups(I, J, m):
+        return connected_components(coo_matrix((np.ones(len(I)), (I, J)), shape=(m, m)), directed=False)[1]
+
+    def nxt(s):  # (corner s begins side s, this one ends it)
+        return s - s % 3 + (s % 3 + 1) % 3
+
+    fwd = T.reshape(-1) < np.roll(T, -1, axis=1).reshape(-1)
+    order, at = np.argsort(inv, kind="stable"), np.r_[0, np.cumsum(cnt)]
+    V = (P - P.mean(axis=0))[T]
+    vol = np.einsum("ij,ij->i", V[:, 0], np.cross(V[:, 1], V[:, 2])) / 6.0
+    area = 0.5 * np.linalg.norm(np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0]), axis=1)
+    inside_out = float(vol.sum()) < 0.0
+    eps = 4.0 * coord_eps(float(np.abs(P).max()))
+    parted, flat, loose = [], [], []  # the pairs of sides at each edge; triangles lying on another; sides left alone
+    for e in many.tolist():
+        ss = order[at[e] : at[e + 1]].tolist()
+        a, b = E[ss[0]]
+        ax = (P[b] - P[a]) / max(float(np.linalg.norm(P[b] - P[a])), 1e-300)
+        w, ref = [], None
+        for s in ss:
+            r = P[T[s // 3, (s % 3 + 2) % 3]] - P[a]
+            r = r - (r @ ax) * ax
+            if ref is None:
+                ref, ort = r, np.cross(ax, r)
+            w.append((math.atan2(float(r @ ort), float(r @ ref)) % (2.0 * math.pi), s, float(np.linalg.norm(r)), bool(fwd[s])))
+        got = []
+        while len(w) >= 2:
+            g = min(
+                ((abs((x[0] - y[0] + math.pi) % (2.0 * math.pi) - math.pi), i, j) for i, x in enumerate(w) for j, y in enumerate(w) if i < j and x[3] != y[3]),
+                default=None,
+            )
+            if g is None or g[0] * min(w[g[1]][2], w[g[2]][2]) > eps:
+                break
+            got.append((w[g[1]][1], w[g[2]][1]))
+            w = [x for i, x in enumerate(w) if i not in g[1:]]
+        on = [s // 3 for p in got for s in p]
+        w.sort()
+        m = len(w)
+        if m % 2 or any(w[i][3] == w[(i + 1) % m][3] for i in range(m)):
+            loose += ss
+            continue
+        k = next((i for i in range(m) if w[i][3] == inside_out), 0)
+        parted.append(got + [(w[(k + i) % m][1], w[(k + i + 1) % m][1]) for i in range(0, m, 2)])
+        flat += on
+    if not parted:
+        return P, T, 0, 0
+    two = at[np.flatnonzero(cnt == 2)]
+    S = np.vstack([np.c_[order[two], order[two + 1]], np.array([p for got in parted for p in got])])
+    # the corners at the two ends of the sides joined; a vertex on no such edge, or on one left alone, stays one
+    I, J = ([np.where(fwd[s], s, nxt(s)), np.where(fwd[s], nxt(s), s)] for s in (S[:, 0], S[:, 1]))
+    whole = np.ones(len(P), bool)
+    whole[E[order[at[many]]]] = False
+    whole[E[loose]] = True
+    c = np.argsort(T.ravel(), kind="stable")
+    c = c[whole[T.ravel()[c]]]
+    q = T.ravel()[c][1:] == T.ravel()[c][:-1]
+    new = groups(np.concatenate(I + [c[1:][q]]), np.concatenate(J + [c[:-1][q]]), 3 * n)
+    # the walls: closed, no thickness
+    body = groups(S[:, 0] // 3, S[:, 1] // 3, n)
+    wall = np.isin(np.arange(body.max() + 1), body[flat]) & (np.abs(np.bincount(body, vol)) <= eps * np.bincount(body, area))
+    wall[body[np.flatnonzero(cnt[inv] == 1) // 3]] = False
+    wall[body[np.array(loose, int) // 3]] = False
+    gone = wall[body]
+    first = np.zeros(int(new.max()) + 1, int)
+    first[new] = np.arange(3 * n)
+    P2, T2, own = P[T.ravel()[first]].tolist(), new.reshape(-1, 3).tolist(), list(range(n))
+    # two pairs still between the same two vertices (an edge alone, one fan at each end): the second gets a vertex halfway
+    for got in parted:
+        seen = set()
+        for p in got:
+            x, y = int(new[p[0]]), int(new[nxt(p[0])])
+            if gone[p[0] // 3]:
+                continue
+            if (min(x, y), max(x, y)) not in seen:
+                seen.add((min(x, y), max(x, y)))
+                continue
+            P2.append([0.5 * (u + v) for u, v in zip(P2[x], P2[y])])
+            for f in (p[0] // 3, p[1] // 3):
+                i = next(i for i in [f] + list(range(n, len(T2))) if own[i] == f and x in T2[i] and y in T2[i])
+                t = T2[i]
+                j = next(j for j in range(3) if {t[j], t[(j + 1) % 3]} == {x, y})
+                a, b, z = t[j], t[(j + 1) % 3], t[(j + 2) % 3]
+                T2[i] = [a, len(P2) - 1, z]
+                T2.append([len(P2) - 1, b, z])
+                own.append(f)
+    used, T2 = np.unique(np.array(T2)[~gone[own]], return_inverse=True)
+    return np.array(P2)[used], np.asarray(T2).reshape(-1, 3).astype(np.int64), int(gone.sum()), len(parted)
+
+
 def _zip_needles(P, T):
     """
     Zero-area triangles the flip couldn't take away, removed, and the crack
@@ -2004,23 +2433,13 @@ def _zip_needles(P, T):
                     continue
                 w = P[v] - A
                 s = float(np.dot(w, B - A)) / (L * L)
-                if 1e-9 < s < 1.0 - 1e-9 and float(np.linalg.norm(w - s * (B - A))) <= 1e-9 * L:
+                if 1e-9 < s < 1.0 - 1e-9 and float(np.linalg.norm(w - s * (B - A))) <= NEEDLE * L:
                     ins.append((s, v))
             if ins:
                 split[(a, b)] = [v for _, v in sorted(ins)]
         if not split:
             break
-        new = []
-        for t in TT:
-            a, b, c = t
-            for x, y, z in ((a, b, c), (b, c, a), (c, a, b)):
-                if (x, y) in split:
-                    ch = [x] + split[(x, y)] + [y]
-                    new.extend([p, q, z] for p, q in zip(ch[:-1], ch[1:]))
-                    break
-            else:
-                new.append(t)
-        TT = new
+        TT = _split_sides(TT, split)
     T2 = np.array(TT, dtype=np.int64).reshape(-1, 3)
     if len(_needles(P, T2)) or _open_edges(T2) > _open_edges(T):
         return T, 0
@@ -2102,18 +2521,34 @@ def mesh_precheck(P, T, name: str = "mesh"):
     global remesh: the vertices of a CAD export are exact and must stay so.
       - zero-area triangles with a vertex on their side: flipped (ours);
         strips of them removed and the crack zipped (ours);
-      - duplicate triangles: removed;
-      - non-manifold edges and vertices: vertices SPLIT, nothing moves
-        (touching bodies come apart instead of losing faces);
+      - vertices a rounding apart in a mesh of touching bodies: welded (ours);
+      - bodies touching (four triangles on an edge): the walls between them
+        removed, both sides, and their edges parted (ours: _drop_flat_walls,
+        _part_touching);
+      - duplicate triangles left: removed;
+      - non-manifold edges and vertices left: vertices SPLIT, nothing moves;
       - inconsistent winding: re-oriented coherently;
       - holes: closed only up to MESH_CLOSE_HOLES boundary edges (a crack,
         a missing triangle); bigger ones stay open - no geometry invented;
       - self-intersections: only reported (fixing them moves the surface).
     Returns (P, T, report dict).
     """
+    nweld = 0
+    # (a fold isn't a body touching)
+    T, nfold0 = _cancel_folds(T)
+    if MESH_REPAIR:
+        P, T, nweld = _weld(P, T)
     T, nflip = _flip_needles(P, T)
     T, nzip = _zip_needles(P, T)
+    nsplit = 0
+    if MESH_REPAIR:
+        T, nsplit = _match_touching(P, T)
     T, nfold = _cancel_folds(T)
+    nfold += nfold0
+    nflat = nwall = npart = 0
+    if MESH_REPAIR:
+        T, nflat = _drop_flat_walls(P, T)
+        P, T, nwall, npart = _part_touching(P, T)
     c0 = mesh_census(P, T)
     ms = None
     try:
@@ -2130,12 +2565,20 @@ def mesh_precheck(P, T, name: str = "mesh"):
     vols = c0.get("component_volumes", [])
     n_pos = sum(1 for v in vols if v > 0)
     issues = []
+    if nweld:
+        issues.append(f"{nweld} vertices of touching bodies made one with the vertex they lie on")
     if nflip:
         issues.append(f"{nflip} zero-area triangle(s) flipped with their neighbor")
     if nzip:
         issues.append(f"{nzip} zero-area triangle(s) in strips removed and the crack zipped")
     if nfold:
         issues.append(f"{nfold} triangles folded onto their own reverse removed")
+    if nsplit:
+        issues.append(f"{nsplit} sides split at a vertex of the body they touch")
+    if nflat:
+        issues.append(f"{nflat} triangles of walls between touching bodies removed, the rest of their faces cut anew")
+    if npart:
+        issues.append(f"{npart} edges shared by touching bodies parted" + (f", {nwall} triangles of the walls between them removed" if nwall else ""))
     labels = (
         ("repeated_vertex", "triangles with a repeated vertex"),
         ("zero_area", "zero-area triangles left"),
@@ -2186,7 +2629,8 @@ def mesh_precheck(P, T, name: str = "mesh"):
         # vertices where the closed mesh has one (a pinch the solid carries
         # forever). Closing the holes usually cures the vertex by itself:
         # only what is still non-manifold afterwards gets split.
-        if c0.get("boundary_edges") and MESH_CLOSE_HOLES > 0:
+        # (measured now: taking duplicates away and splitting edges open holes too)
+        if MESH_CLOSE_HOLES > 0 and ms.get_topological_measures()["boundary_edges"]:
             nf0 = ms.current_mesh().face_number()
             ms.meshing_close_holes(maxholesize=int(MESH_CLOSE_HOLES), selfintersection=False, newfaceselected=False)
             added = ms.current_mesh().face_number() - nf0
@@ -5409,6 +5853,84 @@ def fit_free(
     return None
 
 
+def _fit_ellipse_wall(P: np.ndarray, Nrep: np.ndarray, d: np.ndarray, X: np.ndarray, Z: np.ndarray, tol: float, check, check_tol) -> Optional[Prim]:
+    """
+    An arc of an ellipse swept along d, up to a half turn and a little: fit_extrusion's height field can't stand up
+    where the ellipse meets a straight side (P: one row per row of Nrep; X, Z: the profile's plane). Only an exact one,
+    seven profile points or more within a tenth of tol: SketchUp's stretched circles, the ends of shovel4's 130 slots,
+    whose first and last strips stayed planes of their own, four to a slot. None otherwise.
+    """
+    C = P.mean(axis=0)
+    q = np.c_[(P - C) @ X, (P - C) @ Z]
+    # (a strip's two ends: a vertex between them is on the chord, not on the curve)
+    N2 = np.c_[Nrep @ X, Nrep @ Z]
+    turn = np.arctan2(N2[:, 0], N2[:, 1])  # (from Z: under 100 degrees)
+    by = np.argsort(turn, kind="stable")
+    strip = np.zeros(len(turn), int)
+    strip[by] = np.r_[0, np.cumsum(np.diff(turn[by]) > math.radians(0.3))]
+    ends = []
+    for k in range(int(strip.max()) + 1):
+        m = np.flatnonzero(strip == k)
+        t = q[m] @ np.array([-N2[m[0], 1], N2[m[0], 0]])
+        ends += [m[int(np.argmin(t))], m[int(np.argmax(t))]]
+    q = q[ends]
+    q = q[[i for i in range(len(q)) if i == 0 or float(np.linalg.norm(q[:i] - q[i], axis=1).min()) > 0.1 * tol]]
+    if len(q) < 7:
+        return None
+    c0, sc = q.mean(axis=0), float(np.abs(q - q.mean(axis=0)).max())
+    x, z = ((q - c0) / sc).T
+    a, b, c, f, g, h = np.linalg.svd(np.c_[x * x, x * z, z * z, x, z, np.ones(len(x))])[2][-1]
+    M = np.array([[a, 0.5 * b], [0.5 * b, c]])
+    if 4.0 * a * c - b * b <= 1e-9:
+        return None
+    o = np.linalg.solve(2.0 * M, [-f, -g])
+    w, U = np.linalg.eigh(M / -(h + 0.5 * float(np.array([f, g]) @ o)))
+    if w[0] <= 0.0 or w[0] < 0.0025 * w[1]:  # (no ellipse, or flatter than 20 to 1)
+        return None
+    ax = sc / np.sqrt(w)
+    if abs(float(ax[0] - ax[1])) <= tol:  # (a circle: cut in arcs under 70 degrees each a cylinder, as ever)
+        return None
+    o = c0 + sc * o
+
+    def near(r):
+        """(parameter, distance) of the ellipse's nearest point"""
+        e = (r - o) @ U
+        t = np.arctan2(e[:, 1] / ax[1], e[:, 0] / ax[0])
+        for _ in range(12):
+            ct, st = np.cos(t), np.sin(t)
+            dx, dy = ax[0] * ct - e[:, 0], ax[1] * st - e[:, 1]
+            g1 = -ax[0] * st * dx + ax[1] * ct * dy
+            g2 = np.maximum((ax[0] * st) ** 2 + (ax[1] * ct) ** 2 - ax[0] * ct * dx - ax[1] * st * dy, 1e-3 * ax.min() ** 2)
+            t = t - np.clip(g1 / g2, -0.3, 0.3)
+        return t, np.hypot(ax[0] * np.cos(t) - e[:, 0], ax[1] * np.sin(t) - e[:, 1])
+
+    t, dev = near(q)
+    if float(dev.max()) > 0.1 * tol:
+        return None
+    t = np.sort(t % (2.0 * math.pi))
+    gap = np.diff(np.r_[t, t[0] + 2.0 * math.pi])
+    k = int(np.argmax(gap))
+    span = 2.0 * math.pi - float(gap[k])
+    if span > math.radians(200.0):
+        return None
+    t0, t1 = t[(k + 1) % len(t)] - 0.06 * span, t[(k + 1) % len(t)] + 1.06 * span
+    n = _BS_DEG + max(4, int(math.ceil(math.degrees(t1 - t0) / 8.0)))
+    y = (P - C) @ d
+    ey = float(np.ptp(y))
+    r_ = float(ax.mean())
+    ku, kv = _bs_knots(t0 * r_, t1 * r_, n), _bs_knots(y.min() - 0.06 * ey, y.max() + 0.06 * ey, 4)
+    ts = np.linspace(t0, t1, 8 * n)
+    curve = o + np.c_[ax[0] * np.cos(ts), ax[1] * np.sin(ts)] @ U.T
+    pl = np.linalg.lstsq(_bs_basis(ts * r_, ku, n), curve, rcond=None)[0]
+    line = C + pl[:, :1] * X + pl[:, 1:] * Z
+    S = SplineSurf(line[:, None, :] + _bs_greville(kv, 4)[None, :, None] * d, ku, kv, local=True)
+    pr = Prim(FREE, C, Z, 0.0, 0.0, 0.0, float(dev.max()))
+    pr.free = S
+    if check is not None and len(check) and check_tol is not None and float(np.abs(S.dist(np.asarray(check, float))).max()) > check_tol:
+        return None
+    return pr
+
+
 def fit_extrusion(P: np.ndarray, Nrep: np.ndarray, d: np.ndarray, tol: float, check: Optional[np.ndarray] = None, check_tol: Optional[float] = None, max_tilt_deg: float = 70.0, max_radius: float = math.inf, spline: bool = True) -> Optional[Prim]:
     """
     A B-spline profile swept along d: the wall of an extruded sketch.
@@ -5447,7 +5969,8 @@ def fit_extrusion(P: np.ndarray, Nrep: np.ndarray, d: np.ndarray, tol: float, ch
     Z = Z / np.linalg.norm(Z)
     ct = Nrep @ Z
     if float(ct.min()) < math.cos(math.radians(max_tilt_deg)):
-        return None  # the profile folds back on itself
+        # the profile folds back on itself, or nearly
+        return _fit_ellipse_wall(P_all, Nrep, d, np.cross(d, Z), Z, tol, check, check_tol) if spline and float(ct.min()) > math.cos(math.radians(100.0)) else None
     Y = d
     X = np.cross(Y, Z)
     X = X / np.linalg.norm(X)
@@ -23556,6 +24079,7 @@ HINTS: Optional[List["Hint"]] = None
 HINT_MAX_DEV = 5.0
 # tools/contours.py's "auto" hints: a plane, cylinder or cone within this (mm, its FIT_TOL) before a free-form patch
 HINT_NEAR = 5e-3
+HINT_SHEET_FACETS = 200  # a contours hint nothing else holds: fit_sheet on up to this many facets (coarse faces: fit_fill has the fine ones)
 HINT_FACET_SLACK = 2.0  # a hint's analytic piece may sag below its facets up to this x Engine.facet_cap
 
 
@@ -23769,6 +24293,26 @@ def _hint_free(topo, G, tol: float, min_faces: int, widen=(1.0, 3.0, 10.0, 30.0)
             pr.merged = None
             return pr
     return None
+
+
+def _hint_sheet(topo, G, tol: float) -> Optional[Prim]:
+    """fit_sheet (a face the file tells) over the facets G of a tools/contours.py hint; None if it doesn't hold."""
+    if len(G) > HINT_SHEET_FACETS or _is_ring(topo, G):
+        return None
+    tri = PatchFiller(topo, tol, 1).triangles(sorted(G))
+    if tri is None:
+        return None
+    ct = max(_hint_check_tol(tol), 1.5 * _chord_sag(topo, sorted(G)))
+    # (not _worker_sheet: it holds long sides straight, and the diagonals of these aren't rulings - 0.33 mm off)
+    try:
+        pr = fit_sheet(tri[0], tri[1], tol, sag_points(topo, sorted(G), long=True), ct)
+    except Exception:
+        pr = None
+    if pr is not None:
+        pr.fill = pr.merged = None
+        d = np.abs(pr.dist(tri[0]))
+        pr.rms, pr.max_res = float(np.sqrt(np.mean(d**2))), float(d.max())
+    return pr
 
 
 def _hint_tube(topo, G, tol: float) -> Optional[Prim]:
@@ -24248,13 +24792,17 @@ def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float
             # its verdict says more)
             h.result = h.result or f"only {len(G)} facet{'s' if len(G) != 1 else ''} of it left to fit"
             continue
-        def held(parts=None):
+        def held(parts=None, sheet=None):
             """(pieces, their regions, why they won't do)"""
-            pieces = fit_hint(h.kind, topo, G, tol_fit, min_faces, allow_free, near=HINT_NEAR if h.max_dev is not None else None,
+            pieces = [(sheet, G)] if sheet is not None else fit_hint(h.kind, topo, G, tol_fit, min_faces, allow_free, near=HINT_NEAR if h.max_dev is not None else None,
                               surface=h.surface, arcs_cap=(h.max_dev or HINT_MAX_DEV) * max_edge_tol, parts=parts)
             if not pieces:
                 return [], [], f"no {h.kind} fits its {len(G)} facets"
             Rs = [describe_region(pr, topo, F) for pr, F in pieces]
+            if sheet is not None:
+                # (its own vertices: Topo.verts has the far end of a chord for a vertex on it, and one of these was
+                # past the border, on the other side of the blade, 0.45 mm off - what fit_fill was refused for too)
+                Rs[0].max_res = sheet.max_res
             worst, cap = max(R.max_res for R in Rs), (h.max_dev or HINT_MAX_DEV) * max_edge_tol
             if h.max_dev is not None:
                 # (a hint no one picked - tools/contours.py's: on test12 a free-form patch within 12 microns of the
@@ -24276,6 +24824,18 @@ def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float
             return pieces, Rs, ""
 
         pieces, Rs, why = held()
+        if why and h.kind == "freeform" and h.max_dev is not None and allow_free:
+            # ⚠️ A FEW COARSE FACETS BETWEEN TWO RAILS: the walls of shovel4's neck, 492 mm2 in 23 facets, every vertex
+            # on their border. fit_fill was refused 0.45 mm off, and they stayed 23 planes each; fit_sheet, on their
+            # triangles, holds them within the chords' own sag, 0.09, with 4 x 11 poles.
+            # (not where the seeds have one analytic surface over most of it)
+            Gs, area = set(G), sum(topo.areas[i] for i in G)
+            lead = max((sum(topo.areas[i] for i in R.faces if i in Gs) for R in regions if R.prim.kind != FREE), default=0.0)
+            sh = _hint_sheet(topo, G, tol_fit) if lead < HINT_SEED_SHARE * area else None
+            if sh is not None:
+                again = held(sheet=sh)
+                if again[0]:
+                    pieces, Rs, why = again
         if why and h.kind == "freeform" and h.max_dev is not None and allow_free:
             # ⚠️ WHAT NO SHEET HOLDS WHOLE, IN PIECES - WHERE THAT BEATS THE SEEDS. test18's leg: 6 patches for 28
             # faces. But one seed region had 77% of test15's 1,424 mm2 group, and in patches the exact tori and arcs
@@ -25476,6 +26036,8 @@ def main(argv=None) -> int:
 
     Log.info("Sequence: " + " ".join(w + ("" if v is None or v <= 0 else f"({v:g})") for w, v in seq))
     contours = bool(getattr(args, "contours", False)) and not only_a
+    if not only_a and not getattr(args, "sequence", None):
+        Log.info("(C A once more where Phase C refuses regions" + ("; all of it a second time if the contours find faces it cut)" if contours else ")"))
     first_a: List = []
     mesh = shape if contours else None  # (the mesh as read, for contours.py: not read a second time)
     known = _known_pass(shape, args, seq, before, stem, out_path) if contours else None

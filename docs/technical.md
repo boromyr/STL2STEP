@@ -128,9 +128,20 @@ by remeshing, so the vertices of a CAD export stay exact:
   them (a zero-width sliver the exporter tessellated as a fan of flat triangles, which flipping
   can't take away) removed and the crack zipped, the triangles on both sides split at each
   other's vertices (`test14`: 441 free edges → 11);
-- duplicate triangles: removed; a pair folded onto its own reverse goes whole (`test20`: taking one of
+- triangles so thin that OpenCascade drops them from the shape without a word (the sine of their second
+  corner below 1e-7): treated as zero-area ones, or each leaves a hole of 3 edges;
+- bodies that touch (an edge shared by four triangles, as in the SketchUp model of a shovel whose ribs rest on
+  its blade): the wall between them removed, both its sides, and the rest joined into one solid; bodies
+  touching along an edge only come apart. In such a mesh, vertices a rounding apart are made one first, then
+  those within 1e-4 diagonals (never farther than its shortest side is long), and a side with another body's
+  vertex on it is split there, both its triangles: the two sides of a wall needn't share their vertices (the
+  shovel's faces after Phase A: 7,433 → 4,051). Where their triangles cross as well, both sides go and what one
+  has past the other is cut anew between the vertices there are, its rim untouched (its last 123
+  self-intersecting triangles → 0, the two round corners at the back exact cylinders again).
+  Removing one triangle of each pair, as before, left 162 open edges in a mesh that has none;
+- duplicate triangles left: removed; a pair folded onto its own reverse goes whole (`test20`: taking one of
   the two left a hole of 4 edges), while two bodies that touch on a triangle both keep theirs;
-- non-manifold edges and vertices: vertices split (bodies that touch come apart, nothing moves);
+- non-manifold edges and vertices left: vertices split (nothing moves);
 - inconsistent winding: re-oriented coherently;
 - holes up to `--close-holes N` boundary edges (default 10): closed; bigger ones stay open;
 - self-intersections: only reported (repairing them would move the surface).
@@ -174,7 +185,9 @@ are reported but left in.
   cylinder or a cone) is merged back into one torus when the torus explains the strips better
   than their own cylinders did. The walls of an extruded outline — a sketch with splines, embossed
   or engraved text — become one surface swept along the extrusion direction: a cylinder when the
-  profile is a circular arc, otherwise a B-spline profile. A band that doesn't take one profile is
+  profile is a circular arc, otherwise a B-spline profile. Half an exact ellipse, standing up where it
+  meets a straight side, goes whole too (a SketchUp shovel's 130 slot ends, 7 facets or more each: with the
+  walls above, 1,285 → 680 faces in one pass). A band that doesn't take one profile is
   cut where its curvature jumps (the end of a fillet, the corner between two curves), and a spline
   wall the seeds had already cut into a few osculating cylinders is taken whole again when one
   profile holds it (`test9` 1,062 → 954 faces, `test8` 479 → 468). Stretches tessellated so
@@ -907,7 +920,10 @@ still happens, but the file with the known faces is kept beside, as `<OUT>_known
     whose header says `<stl unit=MM>` (`test9`), whose strips turn on either side of the border. Five parts
     with their CAD, written again in these two orders: 92% and 73% of 2,746 faces whole. `test15`
     150 → 88 faces, its thread one helical face, `test9` its letters' floors and walls whole, both in less
-    than half the time. It needs numba, and gives way to the contours above for a file in
+    than half the time. A third (`test23`) writes the inside of a face two triangles at a time, a square
+    of its grid, and some of them away from the rest: there only the angles and the surfaces tell the faces,
+    and the pieces are put together across the file's order (read as Autodesk's, each square was a face:
+    7,669 faces in the output, 151 now, 337 → 132 s). It needs numba, and gives way to the contours above for a file in
     another order (`test4`, `test5`, `test17`) or re-written by another program.
     `surfaces` tells what each face lies on: the simplest of plane, cylinder or cone, sphere and torus
     that holds every vertex to the file's precision, else within 5 µm with most vertices on it, or off

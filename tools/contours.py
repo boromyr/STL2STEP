@@ -2705,6 +2705,72 @@ def smooth_teeth(m, lab, spike=TOOTH_SPIKE, reg=TOOTH_REG, slack=TOOTH_SLACK):
     return lab
 
 
+def ellipse_walls(m, lab, tol=SPLIT_TOL, turn=30.0):
+    """
+    The wall of an ellipse swept straight, whole: a face whose strips lie on one exactly (R._fit_ellipse_wall, not a
+    cylinder) takes the strips beside it that do too, whatever face had them. ⚠️ FOUR RULINGS ARE ALWAYS ON A CYLINDER:
+    a slot's flat side and the first strip of each of its rounded ends, as wide one as the other, fitted an r 12 one
+    exactly - 99 of the 135 hints of shovel4 (a SketchUp part: its circles stretched), all refused, 0.29 mm off.
+    """
+    tris = defaultdict(list)
+    for i, l in enumerate(lab.tolist()):
+        tris[l].append(i)
+    nb = defaultdict(list)
+    for (x, y), an in zip(m.ef.tolist(), m.ang.tolist()):
+        nb[x].append((y, an)); nb[y].append((x, an))
+    P, out, sin1 = m.topo.vpos, lab.copy(), math.sin(math.radians(1.0))
+
+    def wall(ts, d):
+        ts = np.asarray(ts)
+        Z = (m.N[ts] * m.area[ts][:, None]).sum(axis=0)
+        Z = Z - (Z @ d) * d
+        z = float(np.linalg.norm(Z))
+        if z < 1e-9:
+            return None
+        Z /= z
+        if float((m.N[ts] @ Z).min()) <= math.cos(math.radians(100.0)):
+            return None
+        return R._fit_ellipse_wall(P[m.tv[ts]].reshape(-1, 3), np.repeat(m.N[ts], 3, axis=0), d, np.cross(d, Z), Z, tol, None, None)
+
+    done = set()
+    for l, ts in sorted(tris.items(), key=lambda x: -len(x[1])):
+        ts = [t for t in ts if t not in done]
+        if len(ts) < 8:
+            continue
+        w, U = np.linalg.eigh(m.N[ts].T @ m.N[ts] / len(ts))
+        d = U[:, 0]
+        if w[1] < 1e-3 or float(np.abs(m.N[ts] @ d).max()) > sin1 or wall(ts, d) is None or _surfaces(m, np.array(ts))[1][0] < FIT_TOL:
+            continue
+        have, front = set(ts), list(ts)
+        while front:
+            for u, an in nb[front.pop()]:
+                if u in have or u in done or an > turn or abs(float(m.N[u] @ d)) > sin1:
+                    continue
+                strip, st = {u}, [u]      # (the whole flat strip, of one face)
+                while st:
+                    for v, a2 in nb[st.pop()]:
+                        if a2 < 0.3 and v not in strip and v not in have and lab[v] == lab[u]:
+                            strip.add(v); st.append(v)
+                if wall(sorted(have | strip), d) is not None:
+                    have |= strip; front += strip
+        done |= have
+        if len(have) > len(ts):
+            out[sorted(have)] = l
+    if (out == lab).all():
+        return lab
+    # (what is left of the faces it took them from may be in pieces)
+    k = m.ef[out[m.ef[:, 0]] == out[m.ef[:, 1]]]
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    c = connected_components(coo_matrix((np.ones(len(k)), (k[:, 0], k[:, 1])), shape=(len(out),) * 2), directed=False)[1]
+    cut, new = set(lab[out != lab].tolist()), int(out.max()) + 1
+    for l in cut:
+        for q in np.unique(c[out == l])[1:]:
+            out[(out == l) & (c == q)] = new
+            new += 1
+    return out
+
+
 def extract(m):
     """(labels, strong, weak, kept) - the whole pipeline on a Mesh"""
     strong, weak = score(m)
@@ -2757,6 +2823,7 @@ def extract(m):
     lab = merge_stairs(m, lab)
     lab = merge_copies(m, lab)
     lab = smooth_teeth(m, lab)
+    lab = ellipse_walls(m, lab)
     return lab, strong, weak, cut
 
 

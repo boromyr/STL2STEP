@@ -243,6 +243,172 @@ class Folds(unittest.TestCase):
         self.assertEqual((n, len(T)), (0, 8))
 
 
+class Needles(unittest.TestCase):
+    def test_too_low_for_occ(self):
+        # a tetrahedron with a vertex 1e-8 off the middle of side 0-1, closed by a triangle that low: MakeShapeOnMesh drops it
+        P = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.5, 1e-8, 0.0]])
+        T = np.array([[0, 2, 4], [4, 2, 1], [0, 4, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]])
+        T2, n = R._flip_needles(P, T)
+        self.assertEqual((n, len(T2), R._open_edges(T2), len(R._needles(P, T2))), (1, 6, 0, 0))
+
+
+class TouchingBodies(unittest.TestCase):
+    BOX = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+
+    def boxes(self, *at, turned=False):
+        # unit cubes, their corners in common one vertex; turned: the second one's face at x = 1 cut along the other diagonal
+        P = np.vstack([np.array([[x, y, z] for x in (0, 1) for y in (0, 1) for z in (0, 1)], float) + o for o in at])
+        T = [self.BOX + 8 * i for i in range(len(at))]
+        if turned:
+            T[1][:2] = [[8, 9, 10], [9, 11, 10]]
+        P, k = np.unique(P, axis=0, return_inverse=True)
+        return P, np.asarray(k).ravel()[np.vstack(T)]
+
+    def check(self, P, T, volumes):
+        E = np.sort(T[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+        self.assertEqual(set(np.unique(E, axis=0, return_counts=True)[1].tolist()), {2})
+        c = R.mesh_census(P, T)
+        self.assertEqual(c["same_direction_edges"], 0)
+        np.testing.assert_allclose(c["component_volumes"], volumes, atol=1e-9)
+
+    def test_a_wall_between_two_goes(self):
+        for turned in (False, True):
+            P, T, wall, _ = R._part_touching(*self.boxes((0, 0, 0), (1, 0, 0), turned=turned))
+            self.assertEqual(wall, 4)
+            self.check(P, T, [2.0])
+
+    def test_two_on_an_edge_come_apart(self):
+        P, T, wall, n = R._part_touching(*self.boxes((0, 0, 0), (1, 1, 0)))
+        self.assertEqual((wall, n), (0, 1))
+        self.check(P, T, [1.0, 1.0])
+
+    def test_an_edge_alone_gets_a_vertex(self):
+        # two cubes on an edge, joined round both its ends by others: its four triangles stay on the same two vertices
+        P, T = self.boxes((0, 0, 1), (1, 1, 1), (0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 0, 2), (1, 0, 2), (1, 1, 2))
+        P2, T2, _, _ = R._part_touching(P, T)
+        self.check(P2, T2, [8.0])
+        self.assertTrue((np.abs(P2 - [1.0, 1.0, 1.5]).max(axis=1) < 1e-12).any())
+
+    def test_a_wall_of_other_vertices_goes(self):
+        # a bar 1 x 2 x 1 on two unit cubes side by side: no side of its face in common with theirs
+        P, T = self.boxes((0, 0, 0), (0, 1, 0), (1, 0, 0))
+        k = np.unique(T[24:])
+        bar = P[k] * [1.0, 2.0, 1.0]
+        P = np.vstack([P, bar])
+        T = np.vstack([T[:24], np.searchsorted(k, T[24:]) + len(P) - 8])
+        P, m = np.unique(P, axis=0, return_inverse=True)
+        T, n = R._match_touching(P, np.asarray(m).ravel()[T])
+        self.assertGreater(n, 0)
+        P2, T2, wall, _ = R._part_touching(P, T)
+        self.assertGreater(wall, 0)
+        self.check(P2, T2, [4.0])
+
+    def test_a_wall_crossing_the_others_goes(self):
+        # a bar 4 x 1 on a 4 x 4 plate: its foot's far rim crosses the diagonal of the plate's top
+        P, T = self.boxes((0, 0, 0), (0, 0, 1))
+        k = np.unique(T[:12])
+        P2 = np.vstack([P[k] * [4.0, 4.0, 1.0], (P[k] + [0.0, 0.0, 1.0]) * [4.0, 1.0, 1.0]])
+        t = np.searchsorted(k, T[:12])
+        P, m = np.unique(P2, axis=0, return_inverse=True)
+        T = np.asarray(m).ravel()[np.vstack([t, t + len(k)])]
+        T, _ = R._match_touching(P, T)
+        T, n = R._drop_flat_walls(P, T)
+        self.assertGreater(n, 0)
+        P2, T2, _, _ = R._part_touching(P, T)
+        self.check(P2, T2, [20.0])
+
+    def test_loops_filled(self):
+        sq = lambda x, y, r: [[x, y], [x + r, y], [x + r, y + r], [x, y + r]]
+        ring = lambda k, back=False: [(k + (j + 1) % 4, k + j) if back else (k + j, k + (j + 1) % 4) for j in range(4)]
+
+        def area(X, t):
+            a, b, c = X[np.array(t)].transpose(1, 0, 2)
+            return 0.5 * float(((b - a)[:, 0] * (c - a)[:, 1] - (b - a)[:, 1] * (c - a)[:, 0]).sum())
+
+        X = np.array(sq(0, 0, 4) + sq(1, 1, 1) + sq(6, 0, 1), float)
+        t = R._fill_loops(X, ring(0) + ring(4, True) + ring(8, True))   # a hole, and a region the other way round
+        self.assertAlmostEqual(area(X, t), 16.0 - 1.0 - 1.0)
+        self.assertIsNone(R._fill_loops(np.array(sq(0, 0, 2) + sq(1, 1, 2), float), ring(0) + ring(4)))   # crossing
+        # two squares with a corner in common
+        X = np.array(sq(0, 0, 1) + [[2, 1], [2, 2], [1, 2]], float)
+        t = R._fill_loops(X, ring(0) + [(2, 4), (4, 5), (5, 6), (6, 2)])
+        self.assertAlmostEqual(area(X, t), 2.0)
+
+    def test_no_weld_past_the_shortest_side(self):
+        # two cubes that touch, a third 5e-5 away: welded, unless the mesh has sides that short itself
+        P, T = self.boxes((0, 0, 0), (1, 0, 0), (0, 1.00005, 0))
+        self.assertEqual(R._weld(P, T)[2], 4)
+        P2 = np.vstack([P, [[5.0, 5.0, 5.0], [5.00004, 5.0, 5.0], [5.0, 6.0, 5.0], [5.0, 5.0, 6.0]]])
+        T2 = np.vstack([T, np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]) + len(P)])
+        self.assertEqual(R._weld(P2, T2)[2], 0)
+
+    def test_whole_check_of_a_damaged_one(self):
+        # a rim a rounding off, and nothing for pymeshlab to do
+        P, T = self.boxes((0, 0, 0), (1, 0, 0))
+        far = np.flatnonzero((P == [1.0, 1.0, 1.0]).all(axis=1))[0]
+        T2 = T.copy()
+        T2[12:][T2[12:] == far] = len(P)
+        P2, T2, c = R.mesh_precheck(np.vstack([P, P[far] + 5e-7]), T2)
+        self.check(P2, T2, [2.0])
+
+    def test_nothing_to_do(self):
+        P, T = self.boxes((0, 0, 0), (3, 0, 0))
+        self.assertIs(R._weld(P, T)[1], T)
+        self.assertIs(R._part_touching(P, T)[1], T)
+
+
+class EllipseWall(unittest.TestCase):
+    def strips(self, a, b, n=12, h=2.0, mid=False):
+        # half an ellipse in n strips swept along z: (one row per corner, its strip's normal, the strips' middles)
+        t = np.linspace(0.0, math.pi, n + 1)
+        q = np.c_[a * np.cos(t), b * np.sin(t)]
+        P, N, M = [], [], []
+        for k in range(n):
+            u, v = q[k], q[k + 1]
+            m = np.array([v[1] - u[1], u[0] - v[0]]) / np.linalg.norm(v - u)
+            row = [u, v] + ([0.5 * (u + v)] if mid and k == 0 else [])
+            P += [[*r, z] for r in row for z in (0.0, h)]
+            N += [[*m, 0.0]] * (2 * len(row))
+            M.append([*(0.5 * (u + v)), 0.5 * h])
+        return np.array(P), np.array(N), np.array(M)
+
+    def test_a_half_turn(self):
+        # shovel4's slot ends; with a vertex on the first chord too
+        for mid in (False, True):
+            P, N, M = self.strips(3.113, 2.042, mid=mid)
+            p = R.fit_extrusion(P, N, np.array([0.0, 0.0, 1.0]), 2.3e-3, check=M, check_tol=0.046)
+            t = np.linspace(0.0, math.pi, 200)
+            on = np.c_[3.113 * np.cos(t), 2.042 * np.sin(t), np.full(200, 0.7)]
+            self.assertEqual(p.kind, R.FREE)
+            self.assertLess(float(np.abs(p.dist(on)).max()), 1e-4)
+
+    def test_not_a_circle_nor_another_curve(self):
+        d, Z, X = np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 0.0]), np.array([-1.0, 0.0, 0.0])
+        P, N, M = self.strips(2.0, 2.0)
+        self.assertIsNone(R._fit_ellipse_wall(P, N, d, X, Z, 2.3e-3, M, 0.046))
+        P, N, M = self.strips(3.0, 2.0)
+        P[:, 1] += 0.01 * np.sin(5.0 * P[:, 0])
+        self.assertIsNone(R._fit_ellipse_wall(P, N, d, X, Z, 2.3e-3, M, 0.046))
+
+
+class HintSheet(unittest.TestCase):
+    def test_a_coarse_wall_between_two_rails(self):
+        # shovel4's neck: every vertex on one of the two rims, 25 mm apart
+        t = np.linspace(0.0, 1.2, 12)
+        low = np.c_[20.0 * np.cos(t), 20.0 * np.sin(t), 3.0 * t]
+        top = np.c_[24.0 * np.cos(t), 24.0 * np.sin(t), 25.0 + 2.0 * t]
+        P = np.vstack([low, top])
+        T = np.array([q for i in range(11) for q in ([i, i + 1, i + 12], [i + 1, i + 13, i + 12])])
+        mk = R._BRepBuilderAPI.BRepBuilderAPI_MakeShapeOnMesh(R._tri_from_arrays(P, T))
+        mk.Build()
+        topo = R.Topo(mk.Shape())
+        p = R._hint_sheet(topo, list(range(topo.nF)), 2e-3)
+        self.assertLess(p.max_res, 2e-3)
+        u = np.linspace(0.02, 1.18, 60)
+        mid = 0.5 * (np.c_[20.0 * np.cos(u), 20.0 * np.sin(u), 3.0 * u] + np.c_[24.0 * np.cos(u), 24.0 * np.sin(u), 25.0 + 2.0 * u])
+        self.assertLess(float(np.abs(p.dist(mid)).max()), 0.15)   # (the chords' sag is 0.03-0.1)
+
+
 class SeamOverhang(unittest.TestCase):
     def overhang(self, low, A, B):
         # rings on a unit cylinder: a circle at z 1 (vertex 0 at u 0), the lower ring at the angles `low`
@@ -393,6 +559,22 @@ class StlOrder(unittest.TestCase):
         self.assertEqual(int(lab.max()) + 1, 82)
         # (runs: a face's triangles are one after the other)
         self.assertTrue((np.diff(lab) >= 0).all())
+
+    def test_grids_two_triangles_at_a_time(self):
+        # (7,671 faces as an Autodesk file, most of them a square of a face's grid)
+        path = os.path.join(os.path.dirname(self.PATH), "test23.stl")
+        if not os.path.exists(path):
+            self.skipTest("no test23")
+        tris = self.so.read(path)
+        self.assertEqual(self.so.Order(tris).way, 3)
+        self.assertEqual(self.so.Order(self.tris).way, 0)
+        lab = self.so.faces(tris)
+        self.assertLess(int(lab.max()) + 1, 160)
+        # a row per face, whichever runs it is in
+        self.assertEqual(len(self.so.surfaces(tris, lab)), int(lab.max()) + 1)
+        o = self.so.Order(tris)
+        k = (lab[o.p] == lab[o.q]) & ~o.unsure
+        self.assertLess(o.ang[k & (o.ang > 60)].size, 20)
 
     def test_another_order_refused(self):
         mixed = self.tris[np.random.default_rng(0).permutation(len(self.tris))]

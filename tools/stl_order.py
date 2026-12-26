@@ -17,12 +17,14 @@ seed it starts from and by what an exact surface (plane, cylinder or cone, spher
 of its vertices: a semi-Markov model whose weights (stl_order.json) come from parts with their CAD
 beside them.
 
-Two more exporters write face by face, in walks of their own (Order.way), read with the same weights
+Three more exporters write face by face, in walks of their own (Order.way), read with the same weights
 less what their walk doesn't say:
   1 an older one of Autodesk's: the same walk, but the flat faces, and some of the others, are
     triangulated another way, whose strips stop one time in seven though they could go on;
   2 "<stl unit=MM>": a strip that meets the border turns on either side, the triangle after the turn
     begun from another corner, and where the next one starts isn't known.
+  3 a mesher of grids ("base", test23): the inside of a face two triangles at a time, a square of its grid, in an order
+    not known. Only that a face is a run counts: its angles and its surface tell it.
 
   import stl_order
   lab = stl_order.faces(stl_order.read("part.stl"))     # a face number per triangle of the file,
@@ -32,6 +34,7 @@ Needs numba (compiled once, the first time it runs).
 """
 import os
 import json
+import heapq
 
 import numpy as np
 import scipy.sparse as sp
@@ -78,7 +81,10 @@ N_COLS = NEXT + 82
 # .92-1 of the triangles that touch the one before, the shuffled ones' .1-.5), and few steps are out of place in the
 # faces found (.01 at most)
 MIN_STRIPS, MIN_TURNED, MAX_BROKEN = .45, .9, .02
+GRID = .2               # (triangles in strips of just two, smooth on their four sides: .33 where grids are written so, .12 at most)
 TURNS = .05             # (the steps begun from another corner: .20 of them where the strips turn so, .02 by chance)
+FOLD = 40.              # (way 3: no face goes round an edge sharper than this)
+SAW, SAW_SIDES, SAW_SMOOTH = 30., 5, 4.     # (nor ends at a saw's edge: its median turn, its sides, the angle across it)
 MAX_LOOSE = .2          # (what the older exporter does at times: .12 of the triangles)
 
 
@@ -172,6 +178,10 @@ class Order:
         c = np.where(r < 0, 8, np.digitize(r, [.3, .45, .55, .8, 1.25, 1.8, 2.2]))
         lo, hi = c.min(axis=1), c.max(axis=1)
         self.next = np.where((lo == 8) & (hi == 8), 0, 1 + 9 * lo + hi)
+        k = self.st[np.diff(np.r_[self.st, n]) == 2]
+        a = np.where(U, 0.0, np.where(A < 0, 180.0, A))
+        if self.way == 0 and 2 * (np.stack([a[k, 0], a[k, 2], a[k + 1, 1], a[k + 1, 2]]) < 12).all(axis=0).sum() > GRID * n:
+            self.way = 3
         # vertices: how many triangles, the first and the last
         t = np.repeat(np.arange(n), 3)
         self.count = np.bincount(tri.ravel(), minlength=len(u)).astype(float)
@@ -286,6 +296,8 @@ def _walk(way, s, e, tri, nbr, pa, pb, flat, ev):
     The other ways: 1 a flat stretch is in an order of its own; 2 a strip may turn on either side, or
     end, and the seeds go round the border by a rule not known (13 what this exporter does at times)."""
     n = e - s
+    if way == 3:
+        return 0.0
     ct = -1
     cj = 0
     odd = 0
@@ -1739,6 +1751,9 @@ def _face_surfaces(S, E, tri, u, N, W, ok, span, first, last, eps0):
 
 def surfaces(tris, lab, eps=0.0):
     """what each face of faces() lies on, a row per face: see _face_surfaces. eps: as for faces()"""
+    if (np.diff(lab) < 0).any():                        # (faces in several runs: way 3)
+        k = np.argsort(lab, kind="stable")
+        tris, lab = tris[k], lab[k]
     o = Order(tris, eps)
     S = np.flatnonzero(np.r_[True, lab[1:] != lab[:-1]])
     return _face_surfaces(S, np.r_[S[1:], o.n], o.tri, o.u, o.N, o.area, o.ok, o.longest, o.first, o.last, o.eps)
@@ -1824,7 +1839,8 @@ def candidates(o, w, hints, true=None, surfaces=True):
     for _ in range(10 if true is None else 6):
         if true is not None:
             S = np.union1d(S, true)
-        S1, _likely = look(S, 60, 10 ** 6, 10 ** 9)
+        # (the squares of a grid hold together only when all of them are there)
+        S1, _likely = look(S, 60 if o.way < 3 else 600, 10 ** 6, 10 ** 9)
         if len(S1) == len(S):
             break
         S = S1
@@ -1903,6 +1919,100 @@ def _joined(o, B):
     return np.array(out)
 
 
+def _gathered(o, B, we, small=60):
+    """the triangles in an order where each small run comes next to the one it goes on into: runs joined two by two, the
+    smoothest border first (edges we), one of the two small; those that never meet a small one stay as they were"""
+    m = len(B)
+    own = np.searchsorted(B, np.arange(o.n), side="right") - 1
+    a, b = own[o.p], own[o.q]
+    k = a != b
+    lo, hi = np.minimum(a, b)[k], np.maximum(a, b)[k]
+    W = [dict() for _ in range(m)]
+    for x, y, v in zip(lo.tolist(), hi.tolist(), we[k].tolist()):
+        W[x][y] = W[y][x] = W[x].get(y, 0.0) + v
+    size = np.diff(np.r_[B, o.n]).tolist()
+    leaves = [[i] for i in range(m)]
+    heap = [(-v, x, y, 0) for x in range(m) for y, v in W[x].items() if x < y and v > 0]
+    heapq.heapify(heap)
+    while heap:
+        v, x, y, _ = heapq.heappop(heap)
+        if W[x] is None or W[y] is None or W[x].get(y) != -v or min(size[x], size[y]) > small:
+            continue
+        if size[x] < size[y]:
+            x, y = y, x
+        # (its place in the file: before or after)
+        leaves[x] = leaves[y] + leaves[x] if leaves[y][0] < leaves[x][0] else leaves[x] + leaves[y]
+        size[x] += size[y]
+        for z, u in W[y].items():
+            del W[z][y]
+            if z != x:
+                W[x][z] = W[z][x] = W[x].get(z, 0.0) + u
+                if W[x][z] > 0:
+                    heapq.heappush(heap, (-W[x][z], min(x, z), max(x, z), 0))
+        W[y], leaves[y] = None, []
+    E = np.r_[B[1:], o.n]
+    order = [i for l in leaves for i in l]
+    return np.concatenate([np.arange(B[i], E[i]) for i in order]), np.r_[0, np.cumsum((E - B)[order])]
+
+
+def _cut_at_folds(o, lab):
+    """no face goes round a sharp edge: a flat wall and the band beside it, meeting along one side of a triangle, were
+    one to the score (test23, and the sheet over both stood 0.18 mm off)"""
+    k = (lab[o.p] == lab[o.q]) & (o.unsure | (o.ang < FOLD))
+    return connected_components(sp.coo_matrix((np.ones(k.sum()), (o.p[k], o.q[k])), shape=(o.n, o.n)), directed=False)[1]
+
+
+def _sawn_joined(o, lab):
+    """faces as one where the smooth border between them is a saw's edge, up and down the squares of the grid: no CAD edge
+    is (test23: 55-69 degrees from a side to the next, 5.5 at most along the others)"""
+    a, b = lab[o.p], lab[o.q]
+    k = np.flatnonzero(a != b)
+    key = np.minimum(a, b)[k] * (int(lab.max()) + 1) + np.maximum(a, b)[k]
+    order = np.argsort(key, kind="stable")
+    par = np.arange(int(lab.max()) + 1)
+    for e in np.split(k[order], np.flatnonzero(np.diff(key[order])) + 1):
+        if len(e) < SAW_SIDES or np.median(o.ang[e]) > SAW_SMOOTH:
+            continue
+        at = {}
+        for x, y in zip(o.tri[o.p[e], o.jp[e]].tolist(), o.tri[o.p[e], (o.jp[e] + 1) % 3].tolist()):
+            at.setdefault(x, []).append(y)
+            at.setdefault(y, []).append(x)
+        v = np.array([(c[0], x, c[1]) for x, c in at.items() if len(c) == 2]).reshape(-1, 3)
+        if len(v) < SAW_SIDES - 1:
+            continue
+        d, g = o.u[v[:, 1]] - o.u[v[:, 0]], o.u[v[:, 2]] - o.u[v[:, 1]]
+        turn = np.degrees(np.arctan2(np.linalg.norm(np.cross(d, g), axis=1), (d * g).sum(axis=1)))
+        if np.median(turn) > SAW:
+            par[_find(par, int(lab[o.p[e[0]]]))] = _find(par, int(lab[o.q[e[0]]]))
+    return np.unique(np.array([_find(par, i) for i in range(len(par))])[lab], return_inverse=True)[1].ravel()
+
+
+def _put_together(tris, eps, B, scan, full, more, window=150):
+    """a face number per triangle, from the runs B: this exporter writes some triangles of a face away from the rest, so
+    the runs, in an order where such pieces are beside their face, are chosen again among the unions of them"""
+    perm = np.arange(len(tris))
+    for _ in range(6):
+        o = Order(tris[perm], eps)
+        o.way = 3
+        k, C = _gathered(o, B, o.edge_weights(scan))
+        perm, was = perm[k], len(B)
+        o = Order(tris[perm], eps)
+        o.way = 3
+        i, j = np.triu_indices(len(C), 1)
+        k = j - i <= window
+        L = Lattice(o, np.c_[C[i[k]], C[j[k]]], scan, 0.0)
+        L.add_surfaces()
+        B = L.cuts(full, more)
+        if len(B) >= was:
+            break
+    lab = np.zeros(len(tris), int)
+    lab[B[1:]] = 1
+    out = np.empty(len(tris), int)
+    out[perm] = np.cumsum(lab)
+    o = Order(tris, eps)
+    return _sawn_joined(o, _cut_at_folds(o, out))
+
+
 def faces(tris, weights=None, eps=0.0):
     """the CAD face of each triangle of the file, None when it is not in the exporter's order (or there is no numba).
     eps: how far off its surface a vertex is, where the file has more than float32's step (noise, rounded coordinates)"""
@@ -1923,6 +2033,8 @@ def faces(tris, weights=None, eps=0.0):
             for w in (scan, full):
                 w[[CREASE + 21 + 5 * i + j for i in (0, 1) for j in (2, 3, 4)]] -= 6
                 w[ONE] += 1
+                if o.way == 3:
+                    w[SEED:INSIDE + 2] = 0
         least = 1e-9 if o.way == 0 else 1e-30       # (nor is a run dropped before its surface has spoken)
         L = Lattice(o, candidates(o, scan, hints), scan, least)
         if o.way == 0:
@@ -1931,6 +2043,8 @@ def faces(tris, weights=None, eps=0.0):
         B = L.cuts(full, .4 if o.way else 0.0)
         ev = columns(o, B, np.r_[B[1:], o.n])[:, EVENT:EVENT + 14].sum(axis=0)
         if ev[0, 1] + ev[0, 3] + ev[0, 9] + ev[0, 10] <= MAX_BROKEN * o.n and ev[0, 13] <= MAX_LOOSE * o.n:
+            if o.way == 3:
+                return _put_together(tris, eps, B, scan, full, .4)
             if o.way:
                 B = _joined(o, B)
             lab = np.zeros(o.n, int)
