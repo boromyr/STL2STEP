@@ -18,3 +18,5 @@ __pycache__/
 viewer_uploads/
 *.contours.json
 *.hot.pkl
+*.out
+.vscode/
