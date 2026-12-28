@@ -14,7 +14,7 @@ is no global Sewing and nothing is rebuilt globally.
 
 ### Requirements
 
-- Python 3.9+
+- Python 3.14 (on Windows `refit.py` downloads it into `.deps/`: any Python 3.10+ is enough to start it)
 - [OpenCascade bindings](https://github.com/CadQuery/OCP) (`cadquery-ocp`), `numpy`, `scipy`
 - `pymeshlab` (optional but recommended: enables mesh repair, see below)
 
@@ -22,9 +22,10 @@ is no global Sewing and nothing is rebuilt globally.
 pip install cadquery-ocp numpy scipy pymeshlab
 ```
 
-Works with OCP 7.x and 8.x. `cadquery-ocp` 8.0.1 is built against `vtk==9.6.2`: with a newer vtk
-(e.g. after a blanket `pip` upgrade) `import OCP` fails with "DLL load failed" — pin `vtk==9.6.2` if
-that happens. `scipy` is needed by the mesh check and by `tools/qa.py`; without `pymeshlab` the mesh
+Works with OCP 7.x and 8.x. `refit.py` (and so the viewer) keeps `cadquery-ocp` and the exact `vtk`
+it links against in `.deps/` inside the repo: downloaded on first start, updated to PyPI's latest
+(checked once a day), so upgrading the system's packages cannot break `import OCP`.
+`REFIT_NO_AUTOINSTALL=1` turns downloads off. `scipy` is needed by the mesh check and by `tools/qa.py`; without `pymeshlab` the mesh
 check still runs (on `numpy` alone) and defects are reported but left unrepaired.
 
 ### First run

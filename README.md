@@ -2,7 +2,7 @@
 
 **Convert triangle meshes (STL) into clean, analytic CAD models (STEP).**
 
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Python 3.14](https://img.shields.io/badge/python-3.14-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Geometry kernel: OpenCascade](https://img.shields.io/badge/kernel-OpenCascade-orange)](https://github.com/CadQuery/OCP)
 
@@ -46,27 +46,70 @@ closed solid that you can open in any CAD program, in place of thousands of tria
 
 ## Installation
 
-Refit needs Python 3.14.
-
 ```bash
 git clone https://github.com/boromyr/STL2STEP.git
 cd STL2STEP
-pip install cadquery-ocp numpy scipy
-pip install pymeshlab numba pywebview   # optional, recommended
 ```
 
-| Optional package | What it adds |
+No `git`? Use **Code > Download ZIP** on GitHub and unpack it.
+
+Then follow your system. On the first start Refit downloads what it needs, which can take several
+minutes: wait for it to finish. Later starts need no download.
+
+### Windows
+
+1. Install any Python 3.10 or newer from [python.org](https://www.python.org/downloads/).
+2. Double-click `Refit Viewer.pyw`, or convert from a terminal in the project folder:
+
+   ```powershell
+   python refit.py test/test0.stl
+   ```
+
+That is all. Refit downloads its own Python 3.14, OpenCascade and the other packages into `.deps/`
+inside the project and always runs on them, so you can upgrade the system's Python to any version.
+The installed Python only starts it. A console window shows the progress of the download.
+
+### Linux
+
+Refit runs on the system's Python: use **3.14**, in a virtual environment.
+
+```bash
+python3.14 -m venv .venv
+source .venv/bin/activate
+python refit.py test/test0.stl     # installs the packages on the first run
+python viewer/server.py            # the viewer
+```
+
+The viewer opens in the browser. For its own window, run `pip install "pywebview[qt]"`.
+
+### macOS
+
+Install Python **3.14** from [python.org](https://www.python.org/downloads/macos/) or with
+`brew install python@3.14`, then:
+
+```bash
+python3.14 -m venv .venv
+source .venv/bin/activate
+python refit.py test/test0.stl     # installs the packages on the first run
+python viewer/server.py            # the viewer
+```
+
+In later sessions on Linux and macOS, run `source .venv/bin/activate` first.
+
+> [!NOTE]
+> Linux and macOS have not been tested.
+
+### What gets installed
+
+| Package | What it is for |
 | --- | --- |
-| `pymeshlab` | Automatic mesh repair |
-| `numba` | Reading the original CAD faces from STL files that keep them ([details](#how-it-works)) |
-| `pywebview` | The viewer in its own window, instead of the browser |
+| `cadquery-ocp`, `vtk` | OpenCascade, the geometry kernel. Kept in `.deps/` and updated to the latest release |
+| `numpy`, `scipy` | Numerics |
+| `pymeshlab` | Optional: automatic mesh repair |
+| `numba` | Optional: reading the original CAD faces from STL files that keep them ([details](#how-it-works)) |
+| `pywebview` | Optional: the viewer in its own window, instead of the browser |
 
-Refit installs any missing package with pip when it starts, optional ones included. Set
-`REFIT_NO_AUTOINSTALL=1` to turn this off.
-
-> [!TIP]
-> If `import OCP` fails with "DLL load failed", install the matching version of VTK:
-> `pip install vtk==9.6.2`.
+Set `REFIT_NO_AUTOINSTALL=1` to turn all downloads off. To start over, delete the `.deps/` folder.
 
 ## Quick start
 

@@ -14,6 +14,9 @@ __pycache__/
 # local backups
 .bak/
 
+# OpenCascade + VTK, installed by refit.py
+.deps/
+
 # viewer uploads
 viewer_uploads/
 *.contours.json
