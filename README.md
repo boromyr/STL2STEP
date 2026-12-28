@@ -46,7 +46,7 @@ closed solid that you can open in any CAD program, in place of thousands of tria
 
 ## Installation
 
-Refit needs Python 3.9 or later.
+Refit needs Python 3.14.
 
 ```bash
 git clone https://github.com/boromyr/STL2STEP.git
