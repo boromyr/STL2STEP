@@ -766,42 +766,34 @@ def update_ocp(root: str) -> Optional[str]:
 
 
 def ensure_dependencies() -> None:
-    """Startup check: pip-installs every missing package, optional ones too
-    (pymeshlab = mesh repair, pywebview = viewer window). Runs before the first
-    third-party import. REFIT_NO_AUTOINSTALL=1 only reports what is missing."""
+    """Startup check: pip-installs every missing package, all of them needed
+    (pymeshlab = mesh repair, numba = speed of the CAD-face reading, pywebview =
+    viewer window). Runs before the first third-party import.
+    REFIT_NO_AUTOINSTALL=1 only reports what is missing."""
     import importlib.util
     import subprocess
 
-    required = {"numpy": "numpy", "scipy": "scipy", "OCP": "cadquery-ocp"}
-    optional = {"pymeshlab": "pymeshlab", "webview": "pywebview", "numba": "numba"}
+    required = {"numpy": "numpy", "scipy": "scipy", "OCP": "cadquery-ocp", "numba": "numba",
+                "pymeshlab": "pymeshlab", "webview": "pywebview"}
 
-    def missing(table):
-        return [p for m, p in table.items() if importlib.util.find_spec(m) is None]
+    def missing():
+        return [p for m, p in required.items() if importlib.util.find_spec(m) is None]
 
-    def pip(pkgs):
-        exe = sys.executable
-        if os.path.basename(exe).lower() == "pythonw.exe":  # .pyw: no console
-            exe = os.path.join(os.path.dirname(exe), "python.exe")
-        return subprocess.run([exe, "-m", "pip", "install", *pkgs]).returncode == 0
-
-    req, opt = missing(required), missing(optional)
-    if not (req or opt):
+    req = missing()
+    if not req:
         return
     if os.environ.get("REFIT_NO_AUTOINSTALL"):
-        if req:
-            sys.exit("Missing dependencies: pip install " + " ".join(req))
-        return
+        sys.exit("Missing dependencies: pip install " + " ".join(req))
     wait_notice()
-    for group, name in ((req, "required"), (opt, "optional")):
-        if group:
-            print(f"[deps] installing {name} packages: {' '.join(group)}", flush=True)
-            if not pip(group):
-                if name == "required":
-                    sys.exit("Could not install: pip install " + " ".join(group))
-                print("[deps] optional install failed, continuing without", flush=True)
+    print(f"[deps] installing packages: {' '.join(req)}", flush=True)
+    exe = sys.executable
+    if os.path.basename(exe).lower() == "pythonw.exe":  # .pyw: no console
+        exe = os.path.join(os.path.dirname(exe), "python.exe")
+    if subprocess.run([exe, "-m", "pip", "install", *req]).returncode:
+        sys.exit("Could not install: pip install " + " ".join(req))
     importlib.invalidate_caches()
-    if missing(required):
-        sys.exit("Missing dependencies after install: " + " ".join(missing(required)))
+    if missing():
+        sys.exit("Missing dependencies after install: " + " ".join(missing()))
 
 
 # ⚠️ ONE BLAS THREAD PER PROCESS. numpy's OpenBLAS starts a thread per core

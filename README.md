@@ -105,9 +105,9 @@ In later sessions on Linux and macOS, run `source .venv/bin/activate` first.
 | --- | --- |
 | `cadquery-ocp`, `vtk` | OpenCascade, the geometry kernel. Kept in `.deps/` and updated to the latest release |
 | `numpy`, `scipy` | Numerics |
-| `pymeshlab` | Optional: automatic mesh repair |
-| `numba` | Optional: reading the original CAD faces from STL files that keep them ([details](#how-it-works)) |
-| `pywebview` | Optional: the viewer in its own window, instead of the browser |
+| `pymeshlab` | Automatic mesh repair |
+| `numba` | Speed: reading the original CAD faces from STL files that keep them ([details](#how-it-works)) |
+| `pywebview` | The viewer in its own window, instead of the browser |
 
 Set `REFIT_NO_AUTOINSTALL=1` to turn all downloads off. To start over, delete the `.deps/` folder.
 

@@ -16,17 +16,16 @@ is no global Sewing and nothing is rebuilt globally.
 
 - Python 3.14 (on Windows `refit.py` downloads it into `.deps/`: any Python 3.10+ is enough to start it)
 - [OpenCascade bindings](https://github.com/CadQuery/OCP) (`cadquery-ocp`), `numpy`, `scipy`
-- `pymeshlab` (optional but recommended: enables mesh repair, see below)
+- `numba`, `pymeshlab`, `pywebview`; `refit.py` installs whatever is missing on the first start
 
 ```bash
-pip install cadquery-ocp numpy scipy pymeshlab
+pip install cadquery-ocp numpy scipy numba pymeshlab pywebview
 ```
 
 Works with OCP 7.x and 8.x. `refit.py` (and so the viewer) keeps `cadquery-ocp` and the exact `vtk`
 it links against in `.deps/` inside the repo: downloaded on first start, updated to PyPI's latest
 (checked once a day), so upgrading the system's packages cannot break `import OCP`.
-`REFIT_NO_AUTOINSTALL=1` turns downloads off. `scipy` is needed by the mesh check and by `tools/qa.py`; without `pymeshlab` the mesh
-check still runs (on `numpy` alone) and defects are reported but left unrepaired.
+`REFIT_NO_AUTOINSTALL=1` turns downloads off.
 
 ### First run
 
@@ -60,7 +59,6 @@ the report, the final arc-snapping step).
 ### Viewer
 
 ```bash
-pip install pywebview
 python viewer/server.py              # or double-click "Refit Viewer.pyw" in the repo root
 python viewer/server.py part.stl     # with part.stl already open
 ```
