@@ -500,8 +500,8 @@ def contours_bytes(stl, cad=None):
             cls = np.zeros(len(pred), dtype=np.uint32)          # 0 contour (nothing to measure against)
             show = pred.copy()
             if cad:
-                of = C.ground_truth(cad, shB, topo, m)
-                true = of[a] != of[b]
+                of = C.ground_truth(cad, shB, topo, m, stl if c.by_order else None)
+                true = (of[a] != of[b]) & (of[a] >= 0) & (of[b] >= 0)
                 cls[pred & true] = 1                            # caught
                 cls[pred & ~true] = 2                           # false
                 cls[true & ~pred] = 3                           # missed

@@ -180,7 +180,9 @@ EXTRUDE_ANG, EXTRUDE_SHARE, EXTRUDE_AXIS, CARVE_MAX, CARVE_TRIS, CARVE_FACE, CAR
                                 #   normals this many degrees at most off one plane): its rest carved into this many parts at
                                 #   most, each fitting its own surface swept along the same direction (degrees), but for
                                 #   one free-form part of at most CARVE_FREE of the area
+WALL_IN = 0.9                   # whole_walls(): the share of a new face's area that lies in the older one
 HINT_COVER = 0.95               # hints(): a conversion's face holding this share of ours leaves it alone
+ROUND_REDUNDANT = 0.75          # ... a same-kind round already covering this much needs no whole-round hint
 HINT_FRAG, HINT_LOOSE = 15, 0.03  # ... a free-form / torus / sphere face only if cut into this many (mm: torus, sphere)
 HINT_TRIS = 6
 HINT_AXIAL = 3.0                # ... a cylinder or cone within this x FIT_TOL before a torus or sphere within HINT_LOOSE
@@ -462,13 +464,16 @@ def close_gaps(m, keep, lead, hint):
     A contour that stops in the middle of the mesh goes on, along the mesh's edges, to the nearest contour ahead: along
     `hint` edges, over a couple of unmarked ones at most, none of them across a plane, each within 60 degrees of the
     one before. Only the ends of `lead` edges are continued. Returns the edges added.
+    A flat edge whose triangles change across it (Mesh.tess >= TESS_WEAK) is a tangent CAD border, not a plane: the
+    contour may cross it like an unmarked edge (test4: a cylinder tangent to a B-spline, its chain of strong edges
+    ending on one flat edge of 0.03 degrees, was pruned whole).
     """
     import heapq
     P = m.topo.vpos
     keep = keep.copy()
     added = np.zeros(len(keep), dtype=bool)
     at = defaultdict(list)
-    for k in np.nonzero(~m.flat)[0]:
+    for k in np.nonzero(~m.flat | (m.tess >= TESS_WEAK))[0]:
         at[int(m.ev[k, 0])].append(int(k)); at[int(m.ev[k, 1])].append(int(k))
     deg = _degrees(m, keep)
     for v0 in [int(v) for v in np.nonzero((deg == 1) & ~m.rim)[0]]:
@@ -2705,6 +2710,20 @@ def smooth_teeth(m, lab, spike=TOOTH_SPIKE, reg=TOOTH_REG, slack=TOOTH_SLACK):
     return lab
 
 
+def _ellipse_wall(m, ts, d, tol=SPLIT_TOL):
+    """the ellipse swept along d that the triangles ts lie on within tol, None if none"""
+    ts = np.asarray(ts)
+    Z = (m.N[ts] * m.area[ts][:, None]).sum(axis=0)
+    Z = Z - (Z @ d) * d
+    z = float(np.linalg.norm(Z))
+    if z < 1e-9:
+        return None
+    Z /= z
+    if float((m.N[ts] @ Z).min()) <= math.cos(math.radians(100.0)):
+        return None
+    return R._fit_ellipse_wall(m.topo.vpos[m.tv[ts]].reshape(-1, 3), np.repeat(m.N[ts], 3, axis=0), d, np.cross(d, Z), Z, tol, None, None)
+
+
 def ellipse_walls(m, lab, tol=SPLIT_TOL, turn=30.0):
     """
     The wall of an ellipse swept straight, whole: a face whose strips lie on one exactly (R._fit_ellipse_wall, not a
@@ -2718,19 +2737,7 @@ def ellipse_walls(m, lab, tol=SPLIT_TOL, turn=30.0):
     nb = defaultdict(list)
     for (x, y), an in zip(m.ef.tolist(), m.ang.tolist()):
         nb[x].append((y, an)); nb[y].append((x, an))
-    P, out, sin1 = m.topo.vpos, lab.copy(), math.sin(math.radians(1.0))
-
-    def wall(ts, d):
-        ts = np.asarray(ts)
-        Z = (m.N[ts] * m.area[ts][:, None]).sum(axis=0)
-        Z = Z - (Z @ d) * d
-        z = float(np.linalg.norm(Z))
-        if z < 1e-9:
-            return None
-        Z /= z
-        if float((m.N[ts] @ Z).min()) <= math.cos(math.radians(100.0)):
-            return None
-        return R._fit_ellipse_wall(P[m.tv[ts]].reshape(-1, 3), np.repeat(m.N[ts], 3, axis=0), d, np.cross(d, Z), Z, tol, None, None)
+    out, sin1 = lab.copy(), math.sin(math.radians(1.0))
 
     done = set()
     for l, ts in sorted(tris.items(), key=lambda x: -len(x[1])):
@@ -2739,7 +2746,7 @@ def ellipse_walls(m, lab, tol=SPLIT_TOL, turn=30.0):
             continue
         w, U = np.linalg.eigh(m.N[ts].T @ m.N[ts] / len(ts))
         d = U[:, 0]
-        if w[1] < 1e-3 or float(np.abs(m.N[ts] @ d).max()) > sin1 or wall(ts, d) is None or _surfaces(m, np.array(ts))[1][0] < FIT_TOL:
+        if w[1] < 1e-3 or float(np.abs(m.N[ts] @ d).max()) > sin1 or _ellipse_wall(m, ts, d, tol) is None or _surfaces(m, np.array(ts))[1][0] < FIT_TOL:
             continue
         have, front = set(ts), list(ts)
         while front:
@@ -2751,7 +2758,7 @@ def ellipse_walls(m, lab, tol=SPLIT_TOL, turn=30.0):
                     for v, a2 in nb[st.pop()]:
                         if a2 < 0.3 and v not in strip and v not in have and lab[v] == lab[u]:
                             strip.add(v); st.append(v)
-                if wall(sorted(have | strip), d) is not None:
+                if _ellipse_wall(m, sorted(have | strip), d, tol) is not None:
                     have |= strip; front += strip
         done |= have
         if len(have) > len(ts):
@@ -2775,7 +2782,9 @@ def extract(m):
     """(labels, strong, weak, kept) - the whole pipeline on a Mesh"""
     strong, weak = score(m)
     keep = strong.copy()
-    keep |= close_gaps(m, keep, strong, m.hint)
+    # (weak ends too: a tangent CAD border is strong in the middle of its chain and weak at its ends - test4's cylinder
+    # against a B-spline, its last edge weak and flat, the chain pruned whole)
+    keep |= close_gaps(m, keep, strong | weak, m.hint)
     keep |= weak
     strong = strong | (m.poly_off & ~m.flat)
     m.strong = strong
@@ -2827,6 +2836,60 @@ def extract(m):
     return lab, strong, weak, cut
 
 
+def learned_faces(m, lab):
+    """the faces again by what the borders of parts with their CAD beside them look like in a mesh (edge_model.py), which
+    reads extract()'s among the rest; as they are without numba or the model's file"""
+    V = m.topo.vpos[m.tv]
+    turned = np.einsum("ij,ij->i", np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0]), m.N) < 0
+    V[turned] = V[turned][:, ::-1]
+    try:
+        import edge_model
+        found = edge_model.faces(V, lab, R.MESH_ERR)
+    except (ImportError, OSError):
+        return lab
+    return lab if found is None else whole_walls(m, lab, found)
+
+
+def whole_walls(m, old, lab):
+    """
+    The faces lab, but for the walls of old that one rule tells whole whatever their facets look like: those on one
+    exact plane, a coarse polygon's (_chord_axial with vertices on its chords: test17's knob, learned from meshes that
+    have none, came in strips) and an ellipse's (test22's 125 slots: strips turning 20 degrees). The faces of lab lying
+    in one of them (WALL_IN of their area) are one.
+    On the eight parts with their CAD: 0.2 m of false contours less, 0.06 m of true ones - faces on one plane - lost.
+    """
+    old, lab = (np.unique(x, return_inverse=True)[1] for x in (old, lab))
+    P, n = m.topo.vpos, int(old.max()) + 1
+    order = np.argsort(old, kind="stable")
+    at = np.searchsorted(old[order], np.arange(n + 1))
+    eps = 3.0 * max(float(np.spacing(np.float32(np.abs(P).max()))), R.MESH_ERR)
+    sin1 = math.sin(math.radians(1.0))
+    keep = np.zeros(n, dtype=bool)
+    a, b = m.ef[:, 0], m.ef[:, 1]
+    for k in np.unique(old[a[(old[a] == old[b]) & (lab[a] != lab[b])]]):
+        ts = order[at[k]:at[k + 1]]
+        V, s = P[np.unique(m.tv[ts])], _surfaces(m, ts)
+        if s[0][0] <= FIT_TOL:
+            keep[k] = s[0][0] <= eps
+            continue
+        if len(s) > 1:
+            wall = _chord_axial(m, ts, V, s[1][1].prim)
+            if wall is not None and float(wall[0].dist(V).min()) < -FIT_TOL:
+                keep[k] = True
+                continue
+        w, U = np.linalg.eigh(m.N[ts].T @ m.N[ts] / len(ts))
+        d = U[:, 0]
+        if len(ts) >= 8 and w[1] > 1e-3 and float(np.abs(m.N[ts] @ d).max()) <= sin1 and (len(s) < 2 or s[1][0] >= FIT_TOL):
+            keep[k] = _ellipse_wall(m, ts, d) is not None
+    N = int(lab.max()) + 1
+    uq, inv = np.unique(lab.astype(np.int64) * n + old, return_inverse=True)
+    A, (l, k) = np.bincount(inv, m.area), divmod(uq, n)
+    into, first = np.arange(N), {}
+    for x, y in zip(*(q[keep[k] & (A >= WALL_IN * np.bincount(lab, m.area, N)[l])].tolist() for q in (l, k))):
+        into[x] = first.setdefault(y, x)
+    return into[lab]
+
+
 def file_tells(path):
     """whether the order of the triangles in the STL at path tells the CAD's faces (see file_faces)"""
     try:
@@ -2834,6 +2897,38 @@ def file_tells(path):
         return stl_order.faces(stl_order.read(path)) is not None
     except (ImportError, OSError, ValueError):
         return False
+
+
+def in_the_file(m, tris):
+    """
+    Which of the file's triangles each of the mesh's is, by its corners (OCC's reader numbers them its own way). One the
+    reader changed - a triangle of no area is flipped with the neighbour on its long side - is on one the mesh no longer
+    has: that one, among those with an area. By the neighbour it turns least from, all in one plane there, 146 triangles
+    of test24, up to 63 mm long, went to the wrong side of 1,000 mm of borders. -1 where there is none.
+    """
+    n = 3 * len(tris)
+    _, v = np.unique(np.r_[tris.reshape(-1, 3), m.topo.vpos.astype(np.float32)] + np.float32(0), axis=0, return_inverse=True)
+    v = v.ravel().astype(np.int64)
+    N = int(v.max()) + 1
+    key = [(t[:, 0] * N + t[:, 1]) * N + t[:, 2] for t in (np.sort(v[:n].reshape(-1, 3), axis=1), np.sort(v[n:][m.tv], axis=1))]
+    k = np.argsort(key[0], kind="stable")
+    at = np.minimum(np.searchsorted(key[0], key[1], sorter=k), len(k) - 1)
+    at = np.where(key[0][k[at]] == key[1], k[at], -1)
+    new = np.nonzero(at < 0)[0]
+    if len(new):
+        from icp import _pt_tri
+        old = np.setdiff1d(np.arange(len(tris)), at)
+        T = np.asarray(tris, float)[old]
+        L = np.linalg.norm(T - np.roll(T, 1, axis=1), axis=2).max(axis=1)
+        h = np.linalg.norm(np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]), axis=1) / np.maximum(L, 1e-300)
+        old, T = old[h > 1e-6 * L], T[h > 1e-6 * L]
+        C = m.topo.vpos[m.tv[new]].mean(axis=1)
+        for i, x in zip(new.tolist() if len(old) else (), C):
+            d = _pt_tri(np.broadcast_to(x, (len(T), 3)), T[:, 0], T[:, 1], T[:, 2])[0]
+            j = int(np.argmin(d))
+            if d[j] < 1e-3:                     # (mm)
+                at[i] = old[j]
+    return at
 
 
 def file_faces(m, path, surfaces=False):
@@ -2849,20 +2944,16 @@ def file_faces(m, path, surfaces=False):
         tris = stl_order.read(path)
         if tris is not None and R.UNIT != 1.0:  # (as refit reads the mesh)
             tris = tris * np.float32(R.UNIT)
-        found = stl_order.faces(tris, eps=R.MESH_ERR)
+        found, way = stl_order.faces_and_way(tris, eps=R.MESH_ERR)
+        if way:                                 # (a walk that tells less: the mesh's look with it)
+            import edge_model
+            found = np.unique(edge_model.faces(tris, found, R.MESH_ERR, edge_model.TRUST[way]), return_inverse=True)[1]
     except (ImportError, OSError, ValueError):
         return None
     if found is None:
         return None
-    # the mesh's triangles among the file's, by their corners (OCC's reader numbers them its own way)
-    n = 3 * len(tris)
-    _, v = np.unique(np.r_[tris.reshape(-1, 3), m.topo.vpos.astype(np.float32)] + np.float32(0), axis=0, return_inverse=True)
-    v = v.ravel().astype(np.int64)
-    N = int(v.max()) + 1
-    key = [(t[:, 0] * N + t[:, 1]) * N + t[:, 2] for t in (np.sort(v[:n].reshape(-1, 3), axis=1), np.sort(v[n:][m.tv], axis=1))]
-    k = np.argsort(key[0], kind="stable")
-    at = np.minimum(np.searchsorted(key[0], key[1], sorter=k), len(k) - 1)
-    lab = np.where(key[0][k[at]] == key[1], found[k[at]], -1)
+    at = in_the_file(m, tris)
+    lab = np.where(at >= 0, found[at], -1)
     if (lab < 0).mean() > 0.01:
         return None
     n_faces = int(found.max()) + 1
@@ -2909,6 +3000,7 @@ class Contours:
             self.kept = self.labels[m.ef[:, 0]] != self.labels[m.ef[:, 1]]
         else:
             self.labels, self.strong, self.weak, self.kept = extract(m)
+            self.labels = learned_faces(m, self.labels)
         # the contours are where the faces part (after the small ones went to their neighbours)
         self.border = self.labels[m.ef[:, 0]] != self.labels[m.ef[:, 1]]
         self.P0 = topo.vpos[m.ev[:, 0]]
@@ -3357,6 +3449,14 @@ class Contours:
             if kind is None:
                 h = round_hint(l, ts)
                 if h is not None:
+                    # Do not force a whole round again when the conversion
+                    # already made that kind of round as its dominant face.
+                    # The remaining facets may be real neighbours, not slivers
+                    # of a face the second pass has to rebuild.
+                    wanted = h.get("surface", {}).get("kind")
+                    if (top >= 0 and wanted and stype[top].lower() == wanted
+                            and share.max() >= ROUND_REDUNDANT * A):
+                        continue
                     out.append(h)
                     continue
                 # ⚠️ ...BUT A FREE-FORM FACE IN FREE-FORM PIECES IS CUT, HOWEVER FEW: test9's chamfer and blend
@@ -3396,16 +3496,18 @@ class Contours:
 # --- against the true CAD -------------------------------------------------------------------------
 
 def evaluate(m, lab, of, areas):
-    a, b = m.ef[:, 0], m.ef[:, 1]
+    """the faces lab against the CAD's of (ground_truth); the triangles with no CAD face (-1) left out"""
+    known = (of[m.ef] >= 0).all(axis=1)
+    a, b = m.ef[known, 0], m.ef[known, 1]
     true = of[a] != of[b]
     pred = lab[a] != lab[b]
-    smooth = m.ang < 10.0
-    L = m.len
-    out = dict(edges=len(a), cad=int(true.sum()), caught=float((pred & true).sum() / max(true.sum(), 1)), false=float((pred & ~true).sum() / max((~true).sum(), 1)),
+    smooth = m.ang[known] < 10.0
+    L = m.len[known]
+    out = dict(off_cad=int((of < 0).sum()), edges=len(a), cad=int(true.sum()), caught=float((pred & true).sum() / max(true.sum(), 1)), false=float((pred & ~true).sum() / max((~true).sum(), 1)),
                smooth_cad=int((true & smooth).sum()), smooth_caught=float((pred & true & smooth).sum() / max((true & smooth).sum(), 1)))
     # faces: a CAD face is whole if 95% of its area is in one predicted face, and that face is 95% its own
     A_tp = defaultdict(float); A_t = defaultdict(float); A_p = defaultdict(float)
-    for i in range(len(lab)):
+    for i in np.nonzero(of >= 0)[0]:
         A_tp[(int(of[i]), int(lab[i]))] += areas[i]; A_t[int(of[i])] += areas[i]; A_p[int(lab[i])] += areas[i]
     whole = split = merged = 0
     whole_area = 0.0
@@ -3458,7 +3560,51 @@ def surf_sig(shA):
     return np.array(sig)
 
 
-def cad_faces(step, shB, topo, m, defl=0.01, margin=0.03):
+CAD_DEFL = 0.002    # mm: the CAD's tessellation the triangles are measured against
+CAD_OFF = 0.1       # mm: a triangle farther than this from the CAD: the two files disagree there, nothing to measure against
+
+
+def _in_file_order(face, pi, f, cost, out=2.5, step=1.2, bad=0.05):
+    """
+    The CAD face of each triangle where the file goes through the CAD's faces one after the other (Fusion's do: 0 steps
+    back in four of the parts with their CAD): the cheapest way through the faces, never back, each triangle at the cost of
+    being on its own (out where it is not near it), a step to another face at the cost `step`. Along a tangent border the
+    distances alone are a coin's toss, the runs are not. pi: triangles in the file's order, sorted, f their candidate
+    faces, cost. None where over `bad` of the triangles end off every face near them: not such a file.
+    """
+    n, nf = len(face), int(max(f.max(), face.max())) + 1
+    at = np.searchsorted(pi, np.arange(n + 1))
+    F = np.full(nf, step); F[0] = 0.0
+    came = np.full(len(pi), -1)
+    base = 0.0
+    for i in range(n):
+        s, e = at[i], at[i + 1]
+        base += out
+        if s == e:
+            continue
+        k = f[s:e]
+        new = F[k].copy()
+        for q in range(e - s):
+            if k[q] == 0:
+                continue
+            j = int(np.argmin(F[:k[q]]))
+            if F[j] + step < new[q]:
+                new[q] = F[j] + step; came[s + q] = j
+        F[k] = new + cost[s:e] - out
+    got = np.empty(n, dtype=int)
+    k = int(np.argmin(F)); off = 0
+    for i in range(n - 1, -1, -1):
+        got[i] = k
+        s, e = at[i], at[i + 1]
+        q = s + np.nonzero(f[s:e] == k)[0]
+        if len(q) == 0:
+            off += 1
+        elif came[q[0]] >= 0:
+            k = int(came[q[0]])
+    return got if off <= bad * n else None
+
+
+def cad_faces(step, shB, topo, m, defl=CAD_DEFL, margin=0.03, stl=None):
     """
     Per triangle of the mesh: the face of the true CAD it was cut from (the CAD aligned by ICP), and how far its
     centroid is from it. ⚠️ NOT THE NEAREST FACE: beside a tangent edge both faces are within a chord's sag of the
@@ -3468,17 +3614,26 @@ def cad_faces(step, shB, topo, m, defl=0.01, margin=0.03):
     has the plane's normal, the first strip of the round beside it is half a step away; by distance only where the
     normals agree (two patches of one smooth surface). Against exact distances, the triangles on the wrong face: 28
     of test13's 9926 (3389 without the corners), 309 of test12's 53968 (13495).
-    Returns (face index per triangle, distance per triangle, the CAD shape).
+    stl: the file, for its order (_in_file_order). Returns (face index per triangle, distance per triangle, the CAD shape).
     """
+    from align import tri_of
     from icp import align, tri_index
     shA = R.read_input(step)[0]
-    toA, med, mx, tA, fA, tipA, arA = align(shA, shB, defl=defl)
+    tA, fA, _, _ = tri_of(shA, defl)
     idx = tri_index(tA)
+    # (often the two are in one frame already, and the ICP is most of the time)
+    P = topo.vpos[np.linspace(0, len(topo.vpos) - 1, min(len(topo.vpos), 2500)).astype(int)]
+    d = idx.closest(P)[0]
+    if np.median(d) <= defl and np.quantile(d, 0.9) <= 10 * defl:
+        toA = lambda X: np.asarray(X, float)
+    else:
+        toA, _, _, tA, fA, _, _ = align(shA, shB, defl=defl)
+        idx = tri_index(tA)
     nA = np.cross(tA[:, 1] - tA[:, 0], tA[:, 2] - tA[:, 0])
     nA /= np.maximum(np.linalg.norm(nA, axis=1), 1e-300)[:, None]
-    C0 = toA(np.array([topo.cents[i] for i in range(topo.nF)]))
     PA = toA(topo.vpos)
     V = PA[m.tv]
+    C0 = V.mean(axis=1)                  # (not topo.cents: those of a few long triangles are up to 0.45 mm away)
     nM = np.cross(V[:, 1] - V[:, 0], V[:, 2] - V[:, 0])
     nM /= np.maximum(np.linalg.norm(nM, axis=1), 1e-300)[:, None]
     pi, ti, d, _ = idx.near(C0, margin)
@@ -3506,8 +3661,30 @@ def cad_faces(step, shB, topo, m, defl=0.01, margin=0.03):
     o = np.lexsort((d, np.round(ang / 0.2), np.where(far <= 2 * defl, 0, np.round(far / defl)), pi))
     pi, d, f = pi[o], d[o], f[o]
     first = np.r_[True, pi[1:] != pi[:-1]]
+    cand = pi, f, np.minimum(1.0, far[o] / 0.01) + np.minimum(1.0, ang[o] / 12.0)
     face = np.zeros(topo.nF, dtype=int); dist = np.full(topo.nF, np.inf)
     face[pi[first]] = f[first]; dist[pi[first]] = d[first]
+    if stl is not None:
+        import stl_order
+        tris = stl_order.read(stl)
+        if tris is not None and R.UNIT != 1.0:
+            tris = tris * np.float32(R.UNIT)
+        at = in_the_file(m, tris) if tris is not None else np.full(topo.nF, -1)
+        if (at >= 0).mean() > 0.99:
+            # (one the reader changed: after the neighbour it turns least from)
+            a, b = m.ef[:, 0], m.ef[:, 1]
+            for e in np.argsort(m.ang, kind="stable").tolist() if (at < 0).any() else ():
+                for x, y in ((a[e], b[e]), (b[e], a[e])):
+                    if at[x] < 0 <= at[y]:
+                        at[x] = at[y]
+            k = np.argsort(at, kind="stable")
+            rank = np.empty(topo.nF, dtype=int); rank[k] = np.arange(topo.nF)
+            p = rank[cand[0]]
+            w = np.lexsort((cand[1], p))
+            got = _in_file_order(face[k], p[w], cand[1][w], cand[2][w])
+            if got is not None:
+                face[k] = got
+                return face, dist, shA
     # a CAD face is in one piece: a scrap of it elsewhere (slivers, whose normal is noise, on two faces' corners) is the
     # neighbour's across its longest side
     from scipy.sparse import coo_matrix
@@ -3530,9 +3707,12 @@ def cad_faces(step, shB, topo, m, defl=0.01, margin=0.03):
     return face, dist, shA
 
 
-def ground_truth(step, shB, topo, m):
-    """per triangle: the CAD face it came from - faces on one surface that touch counted as one"""
-    face, _, shA = cad_faces(step, shB, topo, m)
+def ground_truth(step, shB, topo, m, stl=None):
+    """per triangle: the CAD face it came from, -1 where the CAD is not (CAD_OFF). Faces on one surface that touch counted
+    as one: the mesh does not tell them apart - but the order of the file stl does, where its faces were read in it"""
+    face, dist, shA = cad_faces(step, shB, topo, m, stl=stl)
+    if stl is not None:
+        return np.where(dist > CAD_OFF, -1, face)
     sg = surf_sig(shA)[face]
     par = list(range(topo.nF))
 
@@ -3546,7 +3726,7 @@ def ground_truth(step, shB, topo, m):
         if sg[a_] == sg[b_]:
             ra, rb = find(a_), find(b_)
             if ra != rb: par[ra] = rb
-    return np.array([find(i) for i in range(topo.nF)])
+    return np.where(dist > CAD_OFF, -1, np.array([find(i) for i in range(topo.nF)]))
 
 
 # --- the picture ----------------------------------------------------------------------------------
@@ -3648,8 +3828,11 @@ def main(argv=None):
         print(f"  near {a.near[:3]} r {a.near[3]}: {len(pls)} contour lines, {sum(p['length'] for p in pls):.2f} mm")
         rep["near_polylines"] = [dict(length=p["length"], strong=p["strong"], angle=p["angle"], closed=p["closed"], ends=[p["points"][0].tolist(), p["points"][-1].tolist()]) for p in pls]
     if a.cad:
-        of = ground_truth(a.cad, shB, topo, c.m)
+        of = ground_truth(a.cad, shB, topo, c.m, a.mesh if c.by_order else None)
         r = evaluate(c.m, c.labels, of, c.areas)
+        Lc = max(r["cad_len"], 1e-300)
+        print(f"  CAD borders {r['cad_len']:.1f} mm: caught {100*r['caught_len']/Lc:.2f}%  false {100*r['false_len']/Lc:.2f}%"
+              + (f"  ({r['off_cad']} triangles over {CAD_OFF} mm off the CAD left out)" if r["off_cad"] else ""))
         print(f"  CAD edges caught {100*r['caught']:.1f}%  false {100*r['false']:.2f}%  | smooth CAD edges ({r['smooth_cad']}) caught {100*r['smooth_caught']:.1f}%")
         print(f"  CAD faces {r['cad_faces']}: whole {r['whole']}, split {r['split']}, merged with another {r['merged']}  (predicted faces {r['pred_faces']})")
         rep["cad"] = r

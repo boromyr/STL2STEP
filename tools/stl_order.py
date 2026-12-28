@@ -36,6 +36,8 @@ import os
 import json
 import heapq
 
+from math import log2
+
 import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
@@ -52,6 +54,13 @@ def _jit(**kw):
 
 
 _range = nb.prange if nb is not None else range
+
+
+def spare_cores():
+    """numba's threads: two cores left to the rest"""
+    if "NUMBA_NUM_THREADS" not in os.environ:
+        nb.set_num_threads(max(1, min(nb.config.NUMBA_NUM_THREADS, (os.cpu_count() or 4) - 2)))
+
 
 # classes: angles in degrees (the last one: an edge of a sliver, whose angle is float32's noise), the
 # ratio of two areas (log2), angles for the pair of them
@@ -1749,6 +1758,96 @@ def _face_surfaces(S, E, tri, u, N, W, ok, span, first, last, eps0):
     return R
 
 
+# (the next two are edge_model.py's. They stay here, by the functions they call: numba's cache on disk looks only at the
+# file a function is in, and from there they went on running the old _fit after a change to it)
+
+@_jit(parallel=True)
+def _surfaces(P, T, tri, u, N, W, ok, span, Q, count, eps0):
+    """the best surface of each set of triangles T[P[i]:P[i+1]]: 0 its vertices, 1 the inner ones,
+    2 triangles, 3 kind, 4-11 as stl_order._judge, 12 vertices on it less the surface's own numbers, 13 area, 14 facets
+    not along one direction, 15 how flat, 16 off its plane; and the surface itself, with the frame it is in"""
+    m = len(P) - 1
+    R, X_ = np.zeros((m, 17)), np.zeros((m, 12))
+    for b in _range(m):
+        ts = T[P[b]:P[b + 1]]
+        f = R[b]
+        ids, c = _vertices(tri[ts], 0, len(ts))
+        n = len(ids)
+        V, inner = np.empty((n, 3)), np.empty(n, np.bool_)
+        for i in range(n):
+            V[i] = u[ids[i]]
+            inner[i] = c[i] == count[ids[i]]
+        K, X, fr = np.zeros((4, 9)), np.zeros((4, 8)), np.zeros(4)
+        _fit(V, inner, Q[ts], N[ts], ok[ts], span[ts], W[ts], eps0, -1, K, X, fr)
+        k = _best_kind(K)
+        f[0] = n
+        f[1] = inner.sum()
+        f[2] = len(ts)
+        f[3] = k
+        f[4:12] = K[k, :8]
+        f[7] *= fr[3]
+        f[10] *= fr[3]
+        f[12] = n - DOF[k] - f[4] - f[5]
+        f[13] = W[ts].sum()
+        M, sure = np.zeros((3, 3)), 0
+        for t in ts:
+            if ok[t]:
+                sure += 1
+                for i in range(3):
+                    for j in range(3):
+                        M[i, j] += N[t, i] * N[t, j] * W[t]
+        if sure >= 3:
+            w, U = _eigen3(M)
+            o = 0
+            for t in ts:
+                if ok[t]:
+                    o += abs(N[t, 0] * U[0, 0] + N[t, 1] * U[1, 0] + N[t, 2] * U[2, 0]) > 4e-3
+            f[14] = o / sure
+            f[15] = np.sqrt(max(w[1], 0) / max(w[2], 1e-300))
+        f[16] = K[0, 3] * fr[3] if K[0, 8] == 1 else np.nan
+        X_[b, :8] = X[k]
+        X_[b, 8:] = fr
+    return R, X_
+
+
+@_jit(parallel=True)
+def _beside(E, lab, R, X, tri, u, N, Q, ok, span, eps):
+    """per edge, the two regions beside it (the better explained first): what their surfaces are, how the triangle
+    across lies on them"""
+    m = len(E)
+    C = np.full((m, 23), np.nan, np.float32)
+    for i in _range(m):
+        t, q = E[i, 0], E[i, 2]
+        C[i, 0] = lab[t] == lab[q]
+        S, P, r = np.zeros((2, 11)), np.empty((4, 3)), np.empty(4)
+        for sd in range(2):
+            g, o = (lab[t], q) if sd == 0 else (lab[q], t)
+            f, x, s = R[g], X[g], S[sd]
+            k = int(f[3])
+            for d in range(3):
+                for c in range(3):
+                    P[c, d] = (u[tri[o, c], d] - x[8 + d]) / x[11]
+                P[3, d] = (Q[o, d] - x[8 + d]) / x[11]
+            _distances(k, x, P, r)
+            off = max(abs(r[0]), max(abs(r[1]), abs(r[2]))) * x[11]
+            s[0] = log2(f[2])
+            s[1] = min(max(f[12], -9.0), 200.0)
+            s[2] = f[4] + f[5]
+            s[3] = f[8]
+            s[4] = k
+            s[5] = log2(max(f[7], 1e-300) / eps)
+            s[6] = f[14]
+            s[7] = f[1]
+            s[8] = log2(max(off, 1e-300) / eps)
+            s[9] = 1 - _along_normal(k, x, P[3], N[o]) * f[11] if ok[o] else 0.0
+            s[10] = log2(max(off, 1e-300) / span[o])
+        w = 0 if S[0, 1] >= S[1, 1] else 1
+        for y in range(11):
+            C[i, 1 + y] = S[w, y]
+            C[i, 12 + y] = S[1 - w, y]
+    return C
+
+
 def surfaces(tris, lab, eps=0.0):
     """what each face of faces() lies on, a row per face: see _face_surfaces. eps: as for faces()"""
     if (np.diff(lab) < 0).any():                        # (faces in several runs: way 3)
@@ -2016,14 +2115,18 @@ def _put_together(tris, eps, B, scan, full, more, window=150):
 def faces(tris, weights=None, eps=0.0):
     """the CAD face of each triangle of the file, None when it is not in the exporter's order (or there is no numba).
     eps: how far off its surface a vertex is, where the file has more than float32's step (noise, rounded coordinates)"""
+    return faces_and_way(tris, weights, eps)[0]
+
+
+def faces_and_way(tris, weights=None, eps=0.0):
+    """faces(), and which exporter's walk it was read in (Order.way)"""
     if nb is None or tris is None or len(tris) < 4:
-        return None
+        return None, None
     o = Order(tris, eps)
     strips = int(((o.pa | o.pb) > 0).sum())
     if strips < MIN_STRIPS * o.n or strips < MIN_TURNED * int((o.nbr[1:] == np.arange(o.n - 1)[:, None]).any(axis=1).sum()):
-        return None
-    if "NUMBA_NUM_THREADS" not in os.environ:       # (two cores left to the rest)
-        nb.set_num_threads(max(1, min(nb.config.NUMBA_NUM_THREADS, (os.cpu_count() or 4) - 2)))
+        return None, None
+    spare_cores()
     scan, full, hints = weights or model()
     while True:
         if o.way:
@@ -2044,12 +2147,12 @@ def faces(tris, weights=None, eps=0.0):
         ev = columns(o, B, np.r_[B[1:], o.n])[:, EVENT:EVENT + 14].sum(axis=0)
         if ev[0, 1] + ev[0, 3] + ev[0, 9] + ev[0, 10] <= MAX_BROKEN * o.n and ev[0, 13] <= MAX_LOOSE * o.n:
             if o.way == 3:
-                return _put_together(tris, eps, B, scan, full, .4)
+                return _put_together(tris, eps, B, scan, full, .4), o.way
             if o.way:
                 B = _joined(o, B)
             lab = np.zeros(o.n, int)
             lab[B[1:]] = 1
-            return np.cumsum(lab)
+            return np.cumsum(lab), o.way
         if o.way:
-            return None
+            return None, None
         o.way = 1

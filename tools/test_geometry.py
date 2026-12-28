@@ -645,6 +645,142 @@ class StlOrder(unittest.TestCase):
         self.assertIsNone(C.file_faces(None, "part.step"))
 
 
+class EdgeModel(unittest.TestCase):
+    """the CAD's faces from what their borders look like (tools/edge_model.py; the first run compiles it, a minute)"""
+
+    HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def setUp(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import contours, stl_order
+        if stl_order.nb is None:
+            self.skipTest("no numba")
+        self.ct, self.so = contours, stl_order
+
+    def test_every_face_of_a_mesh_in_no_order(self):
+        # (test4's triangles are in no exporter's order; its CAD has 51 faces, extract() alone finds 48)
+        c = self.ct.Contours.from_file(os.path.join(self.HERE, "test", "test4.stl"))
+        self.assertFalse(c.by_order)
+        self.assertEqual(len(set(c.labels.tolist())), 51)
+
+    def test_the_order_of_the_triangles_does_not_matter(self):
+        import edge_model
+        tris = self.so.read(os.path.join(self.HERE, "test", "test0.stl"))
+        lab = self.so.faces(tris)
+        k = np.random.default_rng(1).permutation(len(tris))
+        a, b = edge_model.faces(tris, lab)[k], edge_model.faces(tris[k], lab[k])
+        n = len(set(a.tolist()))
+        self.assertEqual(len(set(zip(a.tolist(), b.tolist()))), n)
+        self.assertEqual(len(set(b.tolist())), n)
+
+    def test_an_exact_plane_stays_whole(self):
+        m = self.ct.Mesh(R.Topo(R.read_input(os.path.join(self.HERE, "test", "test0.stl"))[0]))
+        old = self.ct.file_faces(m, os.path.join(self.HERE, "test", "test0.stl"))
+        flat = [l for l in range(old.max() + 1) if (old == l).sum() > 20 and self.ct._surfaces(m, np.flatnonzero(old == l))[0][0] < 1e-6]
+        self.assertTrue(flat)
+        lab = old.copy()
+        t = np.flatnonzero(old == flat[0])
+        lab[t[:len(t) // 2]] = old.max() + 1
+        got = self.ct.whole_walls(m, old, lab)
+        self.assertEqual(len(set(zip(old.tolist(), got.tolist()))), old.max() + 1)
+
+    def halved(self, rim):
+        # A slab with the half ring rim (x, y) for a wall, its flat back, floor and top; old: each one face, lab: the wall
+        # cut in two at its middle. How many faces whole_walls makes of the wall.
+        n = len(rim)
+        P = np.vstack([np.c_[rim, np.full(n, z)] for z in (0.0, 4.0)] + [[[0.0, 0.0, 0.0], [0.0, 0.0, 4.0]]])
+        T = [t for i in range(n - 1) for t in ((i, i + 1, n + i + 1), (i, n + i + 1, n + i))]
+        T += [t for i in range(n - 1) for t in ((2 * n, i + 1, i), (2 * n + 1, n + i, n + i + 1))]
+        T += [(2 * n, 0, n), (2 * n, n, 2 * n + 1), (n - 1, 2 * n, 2 * n + 1), (n - 1, 2 * n + 1, 2 * n - 1)]
+        r = np.zeros(len(T), np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]))
+        r["v"] = P[np.array(T)]
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.stl")
+            with open(p, "wb") as f:
+                f.write(b"slab".ljust(80) + np.uint32(len(T)).tobytes() + r.tobytes())
+            m = self.ct.Mesh(R.Topo(R.read_input(p)[0]))
+        C = m.topo.vpos[m.tv].mean(axis=1)
+        wall = (np.abs(m.N[:, 2]) < 0.5) & (C[:, 1] > 1e-6)
+        old = np.where(wall, 0, np.where(m.N[:, 2] > 0.5, 1, np.where(m.N[:, 2] < -0.5, 2, 3)))
+        lab = np.where(wall & (C[:, 0] < 0), 4, old)
+        self.assertEqual(len(set(lab[wall].tolist())), 2)
+        return len(set(self.ct.whole_walls(m, old, lab)[wall].tolist()))
+
+    def test_an_elliptic_wall_stays_whole(self):
+        a = np.radians(np.linspace(0.0, 180.0, 11))  # (test22's slots)
+        self.assertEqual(self.halved(np.c_[10.0 * np.cos(a), 5.0 * np.sin(a)]), 1)
+        # (a wall on no such surface goes as the model says)
+        self.assertEqual(self.halved(np.c_[10.0 * np.cos(a), 5.0 * np.sin(a) + 0.6 * np.sin(2 * a)]), 2)
+
+    def test_a_coarse_polygon_stays_whole(self):
+        a = np.radians(np.linspace(0.0, 180.0, 25))  # (test17's knob: some vertices on its chords)
+        c = 10.0 * np.c_[np.cos(a), np.sin(a)]
+        self.assertEqual(self.halved(np.insert(c, [3, 9], [(c[2] + c[3]) / 2, (c[8] + c[9]) / 2], axis=0)), 1)
+
+    def test_the_file_of_another_exporter(self):
+        # (stl_order's way 1: its faces go through the model, trusting their borders)
+        p = os.path.join(self.HERE, "test", "test12_foro.stl")
+        self.assertEqual(self.so.faces_and_way(self.so.read(p))[1], 1)
+        c = self.ct.Contours.from_file(p)
+        self.assertTrue(c.by_order)
+        self.assertEqual(len(set(c.labels.tolist())), 142)
+
+    def test_the_truth_runs_in_the_files_order(self):
+        # (three faces, ten triangles each; near the borders the distances take one for the face before or after)
+        true = np.repeat([0, 1, 2], 10)
+        pi = np.repeat(np.arange(30), 3)
+        f = np.tile([0, 1, 2], 30)
+        cost = np.where(f == true[pi], 0.1, 0.9)
+        for i, k in ((8, 1), (12, 0), (21, 1), (25, 0)):
+            cost[3 * i + true[i]], cost[3 * i + k] = 0.4, 0.2
+        nearest = f.reshape(-1, 3)[np.arange(30), cost.reshape(-1, 3).argmin(axis=1)]
+        self.assertEqual(int((nearest != true).sum()), 4)
+        self.assertEqual(self.ct._in_file_order(nearest, pi, f, cost).tolist(), true.tolist())
+        # (a file that goes back is another walk: no answer rather than a wrong one)
+        k = np.tile([2, 0, 1], 10)
+        self.assertIsNone(self.ct._in_file_order(k, np.arange(30), k, np.full(30, 0.1)))
+
+    def test_a_flipped_needle_keeps_its_face(self):
+        # (a box, its top two CAD faces, one either side of a diagonal: a vertex half way along it is of the second alone,
+        # and a triangle of no area closes the crack. The reader flips it with the first's)
+        P = np.array([[0, 0, 0], [8, 0, 0], [8, 8, 0], [0, 8, 0], [0, 0, 5], [8, 0, 5], [8, 8, 5], [0, 8, 5], [4, 4, 5]], float)
+        T = [(4, 5, 6), (4, 6, 8), (4, 8, 7), (8, 6, 7), (0, 2, 1), (0, 3, 2), (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6),
+             (3, 0, 4), (3, 4, 7)]
+        r = np.zeros(len(T), np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]))
+        r["v"] = P[np.array(T)]
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.stl")
+            with open(p, "wb") as f:
+                f.write(b"box".ljust(80) + np.uint32(len(T)).tobytes() + r.tobytes())
+            m = self.ct.Mesh(R.Topo(R.read_input(p)[0]))
+        self.assertGreater(float(m.area.min()), 1.0)
+        at = self.ct.in_the_file(m, r["v"])
+        C = m.topo.vpos[m.tv].mean(axis=1)
+        top = C[:, 2] > 4.999
+        first = top & (C[:, 0] > C[:, 1])
+        self.assertEqual((int(top.sum()), int(first.sum())), (4, 2))
+        self.assertEqual(set(at[first].tolist()), {0})
+        self.assertEqual(set(at[top & ~first].tolist()), {2, 3})
+
+    def test_no_marks_where_the_cad_is_not(self):
+        m = self.ct.Mesh(R.Topo(R.read_input(os.path.join(self.HERE, "test", "test4.stl"))[0]))
+        of = np.arange(len(m.area)) % 5
+        lab = of.copy()
+        lab[:50] = 99
+        of[:50] = -1
+        r = self.ct.evaluate(m, lab, of, m.area)
+        self.assertEqual((r["whole"], r["cad_faces"], r["false_len"], r["off_cad"]), (5, 5, 0.0, 50))
+        self.assertEqual(r["caught_len"], r["cad_len"])
+
+    def test_without_the_models_file(self):
+        import edge_model
+        from unittest import mock
+        m = self.ct.Mesh(R.Topo(R.read_input(os.path.join(self.HERE, "test", "test4.stl"))[0]))
+        lab = np.arange(m.topo.nF) % 7
+        with mock.patch.dict(edge_model._MODEL, clear=True), mock.patch.object(edge_model.np, "load", side_effect=FileNotFoundError):
+            self.assertIs(self.ct.learned_faces(m, lab), lab)
+
+
 class KnownFaces(StlOrder):
     """the faces told by the file as refit's regions (refit.known_faces)"""
 
@@ -749,6 +885,25 @@ class FitSheet(unittest.TestCase):
         # three turns of a flank: laid flat it covers itself
         t, r = np.meshgrid(np.linspace(0.0, 6 * math.pi, 109), np.linspace(4.0, 5.0, 5), indexing="ij")
         self.fit(*self.grid(np.stack([r * np.cos(t), r * np.sin(t), 1.5 * t / (2 * math.pi) + 0.3 * (r - 4.0)], axis=2)))
+
+    def test_thread_keeps_known_uv_when_projection_picks_another_turn(self):
+        t, r = np.meshgrid(np.linspace(0.0, 6 * math.pi, 109), np.linspace(4.0, 5.0, 5), indexing="ij")
+        P, T = self.grid(np.stack([r * np.cos(t), r * np.sin(t), 1.5 * t / (2 * math.pi) + 0.3 * (r - 4.0)], axis=2))
+        original_uv = R.SplineSurf.uv
+        first = [True]
+
+        def wrong_projection(self, points, iters=12):
+            u, v = original_uv(self, points, iters)
+            if first[0]:
+                first[0] = False
+                return u[::-1], v  # a different turn, not the supplied layout
+            return u, v
+
+        R.SplineSurf.uv = wrong_projection
+        try:
+            self.fit(P, T, fine=True)
+        finally:
+            R.SplineSurf.uv = original_uv
 
     def test_a_fillet_along_a_spiral(self):
         # (test21's: a round 1 mm wide, its radius from 21 to 19 in a turn: the profile's way followed the spiral and folded)
@@ -902,6 +1057,114 @@ class SecondC(unittest.TestCase):
 
     def test_a_sequence_written_runs_as_written(self):
         self.assertEqual(self.ran({"C": 2}, "-a", "-c", "-a", "0.005"), "ACA")
+
+
+class ConeCosurfaceMerge(unittest.TestCase):
+    def test_adjacent_conic_pieces_keep_a_shared_support_when_refit_fails(self):
+        # A 0.2 mm axial shift of the independently fitted apex still leaves
+        # both regions on the same conic support within the growth tolerance.
+        z, a = np.meshgrid(np.linspace(0.0, 2.0, 5), np.linspace(-0.8, 0.8, 17), indexing="ij")
+        P = np.stack([(10.0 + 0.5 * z) * np.cos(a), (10.0 + 0.5 * z) * np.sin(a), z], axis=2).reshape(-1, 3)
+        def region(j0, j1):
+            return np.array([i * 17 + j for i in range(4) for j in range(j0, j1 + 1)], int)
+        p0 = R.Prim(R.AXIAL, np.zeros(3), np.array([0.0, 0.0, 1.0]), 10.0, 0.5, 0.0)
+        p1 = R.Prim(R.AXIAL, np.array([0.0, 0.0, 2e-4]), np.array([0.0, 0.0, 1.0]), 10.0, 0.5, 0.0)
+        class Engine:
+            def __init__(self):
+                self.topo = SimpleNamespace(verts={0: P[region(0, 8)], 1: P[region(8, 16)]}, adj=[{1}, {0}], norms={}, areas={}, f_edges=[[], []], e_faces=[], e_verts=[])
+                self.tol_fit, self.tol_grow, self.diag, self.only_cyl = 1e-6, 1e-3, 20.0, False
+            def _worth_merging(self, *args): return True
+            def _pinch_count(self, *args): return 0
+            def _snap_cylinder(self, p, union): return p
+        eng = R.Segmenter.__new__(R.Segmenter)
+        eng.__dict__.update(Engine().__dict__)
+        old = R.refit_exact
+        try:
+            R.refit_exact = lambda *args, **kwargs: None
+            merged = R.Segmenter._merge_cosurface(eng, [(p0, [0]), (p1, [1])])
+            self.assertEqual(len(merged), 1)
+            self.assertLessEqual(float(np.abs(merged[0][0].dist(P)).max()), eng.tol_grow)
+            eng.topo.verts[1] = P[region(8, 16)] + np.array([0.0, 0.0, 5e-4])
+            merged = R.Segmenter._merge_cosurface(eng, [(p0, [0]), (p1, [1])])
+            self.assertEqual(len(merged), 2)
+        finally:
+            R.refit_exact = old
+
+    def known(self, prims, told=(), fit=None):
+        # Faces of two facets each up the cone r = 10 + z/2, on the surfaces given, each with its own hint (told: the
+        # file's, all of them by default); fit: the cone of a union, None if the refit fails.
+        P = np.array([[r, 0.0, z] if k == 0 else [0.0, r, z] for z in range(2 * len(prims)) for k in range(2) for r in [10.0 + 0.5 * z]])
+        n = 2 * len(prims)
+        topo = SimpleNamespace(verts={i: P[2 * i:2 * i + 2] for i in range(n)}, norms={}, areas={}, e_faces=[[i, i + 1] for i in range(n - 1)], faces=list(range(n)))
+        regs = [R.Region(q, [2 * i, 2 * i + 1]) for i, q in enumerate(prims)]
+        for i, reg in enumerate(regs):
+            reg.forced = SimpleNamespace(row=[1] if not told or told[i] else None)
+        old = R.refit_exact, R.describe_region, R._boundary_winds
+        try:
+            R.refit_exact = lambda *a, **k: fit
+            R.describe_region = lambda prim, topo, faces: R.Region(prim, list(faces))
+            R._boundary_winds = lambda *a: False
+            return regs, R._merge_known_cones(list(regs), topo, 1e-3, 20.0)
+        finally:
+            R.refit_exact, R.describe_region, R._boundary_winds = old
+
+    Z = np.array([0.0, 0.0, 1.0])
+
+    def test_known_cones_in_one(self):
+        # (the second with its slope a fit's noise off, the third with its axis the other way: one cone all three)
+        s = 0.500015
+        p, q, r = R.Prim(R.AXIAL, np.zeros(3), self.Z, 10.0, 0.5), R.Prim(R.AXIAL, (10.0 / s - 20.0) * self.Z, self.Z, 10.0, s), R.Prim(R.AXIAL, 2.0 * self.Z, -self.Z, 11.0, -0.5)
+        regs, got = self.known([p, q, r], fit=p)
+        self.assertEqual([g.faces for g in got], [[0, 1, 2, 3, 4, 5]])
+        self.assertEqual([id(g) for g in got[0].fallback], [id(g) for g in regs])  # (each with its hint, if it's refused)
+        self.assertEqual([len(self.known([a, b])[1]) for a, b in ((p, p), (p, r), (r, p))], [1, 1, 1])  # (no refit: either one's)
+
+    def test_known_cones_apart(self):
+        p, q = (R.Prim(R.AXIAL, z * self.Z, self.Z, 10.0, 0.5) for z in (0.0, 1e-2))
+        self.assertEqual([g.faces for g in self.known([p, p, q], fit=p)[1]], [[0, 1, 2, 3], [4, 5]])  # (a step beside it)
+        flip = R.Prim(R.AXIAL, np.zeros(3), -self.Z, 10.0, 0.5)  # (narrowing where the other widens)
+        self.assertEqual(len(self.known([p, flip], fit=p)[1]), 2)
+        self.assertEqual(len(self.known([p, p], told=(True, False), fit=p)[1]), 2)  # (a hand fix is a face of its own)
+
+
+class EmptySurfaceCurves(unittest.TestCase):
+    def rewritten(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.step")
+            with open(p, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            n = R._drop_empty_surface_curves(p)
+            with open(p, encoding="utf-8", newline="") as f:
+                return n, f.read()
+
+    def test_each_edge_gets_its_own_curve(self):
+        # (#1 and #12 against #123: an id is replaced whole, never as the start of another)
+        kept = "#123 = SURFACE_CURVE('',#7,(#8,#9),.PCURVE_S1.);\r\n"
+        text = ("#1 = SURFACE_CURVE('',#5,(),.PCURVE_S1.);\r\n#12 = SURFACE_CURVE('',#6,(),.PCURVE_S1.);\r\n" + kept
+                + "#20 = EDGE_CURVE('',#2,#3,#1,.T.);\r\n#21 = EDGE_CURVE('',#2,\r\n  #3,#12,.T.);\r\n#22 = EDGE_CURVE('',#2,#3,#123,.F.);\r\n")
+        self.assertEqual(self.rewritten(text), (2, kept + "#20 = EDGE_CURVE('',#2,#3,#5,.T.);\r\n#21 = EDGE_CURVE('',#2,\r\n  #3,#6,.T.);\r\n"
+                                                   "#22 = EDGE_CURVE('',#2,#3,#123,.F.);\r\n"))
+
+    def test_a_reference_elsewhere_leaves_the_file(self):
+        text = "#1 = SURFACE_CURVE('',#5,(),.PCURVE_S1.);\n#2 = EDGE_CURVE('',#3,#4,#1,.T.);\n#9 = TRIMMED_CURVE('',#1,(),(),.T.);\n"
+        self.assertEqual(self.rewritten(text), (0, text))
+
+    def test_a_long_accented_name(self):
+        # (OCC folds its header at 72 bytes, through a letter: the file isn't UTF-8, and nothing in it may change or stop us)
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.step")
+            R.write_step(BRepPrimAPI_MakeBox(1.0, 2.0, 3.0).Shape(), p, src="\u00e8" * 40 + ".stl")
+            self.assertEqual(R._drop_empty_surface_curves(p), 0)
+            self.assertAlmostEqual(R.shape_volume(R.read_input(p)[0]), 6.0)
+            with open(p, "rb") as f:
+                head = f.read()
+            self.assertRaises(UnicodeDecodeError, head.decode, "utf-8")
+            with open(p, "wb") as f:
+                f.write(head + b"#900001 = SURFACE_CURVE('',#5,(),.PCURVE_S1.);\n#900002 = EDGE_CURVE('',#3,#4,#900001,.T.);\n")
+            self.assertEqual(R._drop_empty_surface_curves(p), 1)
+            with open(p, "rb") as f:
+                self.assertEqual(f.read(), head + b"#900002 = EDGE_CURVE('',#3,#4,#5,.T.);\n")
 
 
 if __name__ == "__main__":

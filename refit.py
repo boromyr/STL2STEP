@@ -595,6 +595,7 @@ import copy
 import importlib
 import math
 import os
+import re
 import sys
 import time
 import types
@@ -2777,6 +2778,47 @@ def _name_step_model(w, path: str, src: Optional[str]) -> None:
         Log.debug(f"STEP header: {ex}")
 
 
+_EMPTY_SURFACE_CURVE = re.compile(
+    r"(?ms)^[ \t]*#(?P<id>\d+)[ \t]*=[ \t]*SURFACE_CURVE[ \t]*\("
+    r"[ \t]*'(?:[^']|'')*'[ \t]*,[ \t]*#(?P<base>\d+)[ \t]*,"
+    r"[ \t]*\([ \t]*\)[ \t]*,[ \t]*\.PCURVE_S[12]\.[ \t]*\)[ \t]*;"
+    r"[ \t]*(?:\r?\n)?"
+)
+_EDGE_CURVE_ENTITY = re.compile(
+    r"(?ms)^[ \t]*#\d+[ \t]*=[ \t]*EDGE_CURVE[ \t]*\(.*?\)[ \t]*;"
+)
+
+
+def _drop_empty_surface_curves(path: str) -> int:
+    """
+    OCC writes SURFACE_CURVE('',#curve,(),...) when a face has no pcurve.
+    Some STEP readers (CAD Assistant among them) crash on that empty list.
+    EDGE_CURVE accepts the base 3D curve directly, so replace the wrapper by
+    that curve and remove the empty wrapper, leaving real pcurves untouched.
+    (⚠️ latin-1, every byte as it is: OCC folds its lines at 72 bytes, through
+    a letter of two if need be, and a mesh with a long accented name stopped
+    here, at the last step, on a file that wasn't UTF-8)
+    """
+    with open(path, "r", encoding="latin-1", newline="") as f:
+        text = f.read()
+    empty = list(_EMPTY_SURFACE_CURVE.finditer(text))
+    if not empty:
+        return 0
+    replacements = {m.group("id"): m.group("base") for m in empty}
+
+    def edge_curve(m):
+        return re.sub(r"#(\d+)", lambda r: "#" + replacements.get(r[1], r[1]), m.group(0))
+
+    text = _EMPTY_SURFACE_CURVE.sub("", text)
+    text = _EDGE_CURVE_ENTITY.sub(edge_curve, text)
+    # An unexpected reference elsewhere means this is not a safe transformation.
+    if any(r[1] in replacements for r in re.finditer(r"#(\d+)", text)):
+        return 0
+    with open(path, "w", encoding="latin-1", newline="") as f:
+        f.write(text)
+    return len(empty)
+
+
 def write_step(shape, path: str, schema: str = "AP214IS", src: Optional[str] = None, pcurves: bool = False) -> None:
     """
     ⚠️ NO PCURVES BY DEFAULT, LIKE THE CAD. A segment of the mesh left on a
@@ -2803,6 +2845,9 @@ def write_step(shape, path: str, schema: str = "AP214IS", src: Optional[str] = N
         # conversion - checked and reported as this one
         Log.error(f"STEP write failed: {path}")
         sys.exit(3)
+    n_empty = _drop_empty_surface_curves(path)
+    if n_empty:
+        Log.info(f"STEP compatibility: {n_empty} empty pcurve lists written as direct 3D curves")
     Log.ok(f"Saved: {path}  ({os.path.getsize(path) / 1024:,.0f} KB)")
 
 
@@ -2853,8 +2898,8 @@ def unmeshable_faces(shape, defl: float, sets: Optional[Sequence[Tuple[float, fl
     return sorted(bad)
 
 
-def _face_meshes(f, defl: float, ang: float = 0.3) -> bool:
-    """f triangulates (BRepMesh) over its own area, within 10%."""
+def _face_meshes(f, defl: float, ang: float = 0.3, area: Optional[float] = None) -> bool:
+    """f triangulates (BRepMesh) over its own area (area, if already known), within 10%."""
     f = td_Face(f)  # (copy_shape hands back a plain TopoDS_Shape)
     try:
         _BRepMesh.BRepMesh_IncrementalMesh(f, float(defl), False, ang, False)
@@ -2863,11 +2908,10 @@ def _face_meshes(f, defl: float, ang: float = 0.3) -> bool:
         return False
     if tri is None or tri.NbTriangles() == 0:
         return False
-    N = np.array([(q.X(), q.Y(), q.Z()) for q in (tri.Node(k) for k in range(1, tri.NbNodes() + 1))])
-    T = np.array([tri.Triangle(k).Get() for k in range(1, tri.NbTriangles() + 1)], dtype=int) - 1
-    a_mesh = 0.5 * float(np.linalg.norm(np.cross(N[T[:, 1]] - N[T[:, 0]], N[T[:, 2]] - N[T[:, 0]]), axis=1).sum())
-    a = face_area(f)
-    return abs(a_mesh - a) <= 0.1 * a + 1e-6
+    g = GProp_GProps()
+    gp_Surface(f, g, False, True)  # (over the triangles)
+    a = face_area(f) if area is None else area
+    return abs(abs(float(g.Mass())) - a) <= 0.1 * a + 1e-6
 
 
 def _fragile_faces(shape, defl: float) -> Set[int]:
@@ -7784,14 +7828,16 @@ def _sheet_lsq(P, UV, Tm, Bm, nu: int, nv: int, tol: float, past: np.ndarray) ->
 
 
 SHEET_POLES = 5000  # a sheet's grid has so many poles at most
+SCREW_SHEET_POLES = 50000  # a multi-turn thread needs a finer grid along the helix
 
 
-def fit_sheet(P: np.ndarray, T: np.ndarray, tol: float, check: np.ndarray, check_tol: float, rim=None) -> Optional[Prim]:
+def fit_sheet(P: np.ndarray, T: np.ndarray, tol: float, check: np.ndarray, check_tol: float, rim=None, fine: bool = False) -> Optional[Prim]:
     """
     One B-spline over the triangles T of the points P, every one of them the CAD's: the vertices within tol, the facets'
     inner points (check) within check_tol, no more than 0.2% of the area facing off by 60 degrees or more. The sparsest
     grid of the first layout that holds; None if none does. rim: points of its border's curves between the vertices
     (_rim_points: the two ends, how far along, the point), held as these are.
+    fine: only the layouts along a screw, on grids up to SCREW_SHEET_POLES - for a thread the usual ones don't hold.
     """
     n = len(P)
     ea, eb, et, eX = rim[:4] if rim is not None else (np.zeros(0, int), np.zeros(0, int), np.zeros(0), np.zeros((0, 3)))
@@ -7822,7 +7868,8 @@ def fit_sheet(P: np.ndarray, T: np.ndarray, tol: float, check: np.ndarray, check
     # radius and folded 4% of it over, no other layout held 130 mm of it, and test21's one face came out in 69)
     lay.append(lambda: _screw_uv(P, T, FN, A, drift=True))
     Q = P[T].mean(axis=1)
-    for fn in lay:
+    pole_cap = SCREW_SHEET_POLES if fine else SHEET_POLES
+    for fn in (lay[0], lay[-1]) if fine else lay:
         UV = fn()
         if UV is None or float(np.ptp(UV, axis=0).min()) <= 1e-9 or _turned_share(T, UV, big) > 0.02:
             continue
@@ -7836,7 +7883,7 @@ def fit_sheet(P: np.ndarray, T: np.ndarray, tol: float, check: np.ndarray, check
             thin = max(elu, elv) > 3.0 * max(min(elu, elv), 1e-12)
             elu, elv = (max(elu, 0.02 * el), max(elv, 0.02 * el)) if thin else (el, el)
             nu, nv = max(4, int(round(eu / (k * elu))) + _BS_DEG), max(4, int(round(ev / (k * elv))) + _BS_DEG)
-            if nu * nv > SHEET_POLES:
+            if nu * nv > pole_cap:
                 break
             # the facets' points: two to a knot span
             step = 0.5 * min(elu, elv) * max(k, 1.0) if thin else 0.5 * min(eu / max(nu - _BS_DEG, 1), ev / max(nv - _BS_DEG, 1))
@@ -7863,6 +7910,14 @@ def fit_sheet(P: np.ndarray, T: np.ndarray, tol: float, check: np.ndarray, check
                 except Exception:
                     S = None
                     break
+                if fine and off > tol:
+                    # On a multi-turn helix the projection can select a different
+                    # turn even though the supplied UV already fits the vertices.
+                    # Keep that valid layout instead of rejecting a good sheet.
+                    direct = float(np.linalg.norm(S.point(UV[:, 0], UV[:, 1]) - PX, axis=1).max())
+                    if direct <= tol and _turned_share(T, UV, big) <= 2e-3:
+                        off = direct
+                        break
                 if off <= tol or off > 40.0 * tol or turn == 2:
                     break
                 U2 = np.c_[u, v]  # (where the surface has the points, if that turns nothing over)
@@ -7959,7 +8014,7 @@ def _worker_sheet(task):
 
     def fit(w, r):
         try:
-            return fit_sheet(P, T, w * tol, check, w * check_tol, r)
+            return fit_sheet(P, T, w * tol, check, w * check_tol, r, fine)
         except Exception:
             return None
 
@@ -7985,7 +8040,9 @@ def _worker_sheet(task):
         lim = max(10.0 * tol, 3.0 * w * check_tol)
         return q if q is not None and float(off(q).max()) <= lim else pr if float(d.max()) <= lim else None
 
-    for w in (1.0, 3.0):
+    # (⚠️ the fine grids last, once three times the tolerances hold nothing either: before them test15's thread went from
+    # 20x155 poles to 52x439, the file to twice its size and a rim from a curve to a polyline)
+    for fine, w in ((False, 1.0), (False, 3.0), (True, 1.0), (True, 3.0)):
         pr = fit(w, rim) if rim is not None else None
         if pr is not None:
             return held(w, rim, pr)
@@ -12315,6 +12372,18 @@ class Segmenter:
                         continue
                     union = sorted(set(ra) | set(rb))
                     p = refit_exact(union, topo.verts, topo.norms, topo.areas, pa.kind, init=pa)
+                    P = np.vstack([topo.verts[i] for i in union])
+                    if (p is None or float(np.abs(p.dist(P)).max()) > self.tol_grow) and pa.kind == AXIAL and abs(pa.slope) > 1e-9:
+                        # A cone is poorly conditioned when each piece spans only a
+                        # small angular sector: its independently fitted apex may
+                        # move along the axis although both pieces lie on the same
+                        # conic support. Keep an existing support only when it and
+                        # the neighbor each explain the entire union within the
+                        # growth tolerance; never use this for cylinders or other
+                        # surfaces, whose fallback could hide a real radius step.
+                        cone_support_tol = max(2.0 * self.tol_fit, 1e-5 * self.diag)
+                        if max(float(np.abs(pa.dist(P)).max()), float(np.abs(pb.dist(P)).max())) <= cone_support_tol:
+                            p = pa
                     if p is None:
                         continue
                     if abs(p.slope) < 1e-9:
@@ -12335,7 +12404,6 @@ class Segmenter:
                     # regions grew by, and it's tight enough: a real step
                     # between two bores (2 hundredths) blows through it
                     # sixfold and stays two faces.
-                    P = np.vstack([topo.verts[i] for i in union])
                     if float(np.abs(p.dist(P)).max()) > self.tol_grow:
                         continue
                     # ⚠️ AND IT MUST NOT PINCH. Merging four little sphere
@@ -21902,8 +21970,9 @@ def _is_line_edge(e) -> bool:
 class _ArcSurf:
     """Minimal SurfParam over any Geom_Surface, for make_pcurve."""
 
-    def __init__(self, surf):
+    def __init__(self, surf, memo: Optional[dict] = None, tag: tuple = ()):
         self.s = surf
+        self.memo, self.tag = memo, tag  # (see facts in snap_arcs)
         self.periodic_u = bool(surf.IsUPeriodic())
         self.periodic_v = bool(surf.IsVPeriodic())
         self._pr = _m("GeomAPI").GeomAPI_ProjectPointOnSurf()
@@ -21922,6 +21991,10 @@ class _ArcSurf:
         # for the whole pass, the first Perform builds the grid (up to 4 ms
         # on the arm's B-splines, once per chain and face before).
         P = np.atleast_2d(P)
+        key = ("uv",) + self.tag + (P.tobytes(),) if self.memo is not None else None
+        if key is not None and key in self.memo:
+            u, v = self.memo[key]
+            return u.copy(), v.copy()
         u = np.empty(len(P))
         v = np.empty(len(P))
         if not self._ready:
@@ -21933,6 +22006,8 @@ class _ArcSurf:
                 u[i] = v[i] = np.nan
             else:
                 u[i], v[i] = self._pr.LowerDistanceParameters()
+        if key is not None:
+            self.memo[key] = (u.copy(), v.copy())
         return u, v
 
     def point(self, u, v):
@@ -22568,18 +22643,16 @@ def _tangent_strays(fa, fb, P: np.ndarray, stray_deg: float = 1.5, tangent_deg: 
     n = len(P)
     if n < 5:
         return None
-    pr = _m("GeomAPI").GeomAPI_ProjectPointOnSurf()
     props = _m("GeomLProp").GeomLProp_SLProps
-    surf = [_st(BRep_Tool, "Surface")(f) for f in (fa, fb)]
+    surf = [_ArcSurf(_st(BRep_Tool, "Surface")(f)) for f in (fa, fb)]
 
     def angle(i):
         N = []
         for s in surf:
-            pr.Init(_mk_pnt(P[i]), s)
-            if pr.NbPoints() < 1:
+            u, v = (float(x[0]) for x in s.uv(P[i]))
+            if not math.isfinite(u):
                 return math.nan
-            u, v = pr.LowerDistanceParameters()
-            lp = props(s, u, v, 1, 1e-9)
+            lp = props(s.s, u, v, 1, 1e-9)
             if not lp.IsNormalDefined():
                 return math.nan
             d = lp.Normal()
@@ -22613,19 +22686,17 @@ def _seam_agree(fa, fb, P: np.ndarray, cv, g_lim: float, on_curve: bool = False)
     halfway from each to the curve, are dropped onto both surfaces (on_curve:
     their feet on the curve too - a curve that wasn't built on the surfaces).
     """
-    pr = _m("GeomAPI").GeomAPI_ProjectPointOnSurf()
-    sa, sb = _st(BRep_Tool, "Surface")(fa), _st(BRep_Tool, "Surface")(fb)
+    sa, sb = (_ArcSurf(_st(BRep_Tool, "Surface")(f)) for f in (fa, fb))
     S1 = np.vstack([P[:-1] + t_ * (P[1:] - P[:-1]) for t_ in (0.25, 0.5, 0.75)])
     C1 = cv.point(cv.param(S1))
     gmax = 0.0
     for q in np.vstack([S1, 0.5 * (S1 + C1)] + ([C1] if on_curve else [])):
         feet = []
         for srf in (sa, sb):
-            pr.Init(_mk_pnt(q), srf)
-            if pr.NbPoints() < 1:
+            u, v = srf.uv(q)
+            if not math.isfinite(u[0]):
                 return None
-            p = pr.NearestPoint()
-            feet.append(np.array([p.X(), p.Y(), p.Z()]))
+            feet.append(srf.point(u, v)[0])
         g_ = float(np.linalg.norm(feet[0] - feet[1]))
         if g_ > g_lim:
             return None
@@ -22908,7 +22979,7 @@ def _worker_arcs(task):
     MESH_DIGITS, KNOWN = digits, known
     if _W_ARCS is None or _W_ARCS[0] != path:
         sh = _TopoDS.TopoDS_Shape()
-        _st(_BRepTools.BRepTools, "Read")(sh, path, BRep_Builder())
+        _st(_m("BinTools").BinTools, "Read")(sh, path)  # (the text format rounds every number to 15 digits: see face_tag)
         _W_ARCS = (path, sh, Topo(sh))
     with open(path + ".pkl", "rb") as fh:
         memo0, n_c = pickle.load(fh)
@@ -22920,7 +22991,7 @@ def _worker_arcs(task):
         Log.level = lvl
 
 
-def _arcs_speculate(shape, tol: float, memo: Optional[set], cost: List[int], threads: int, seams: bool = False) -> Optional[dict]:
+def _arcs_speculate(shape, tol: float, memo: Optional[set], cost: List[int], threads: int, seams: bool = False, facts: Optional[dict] = None) -> Optional[dict]:
     """
     ⚠️ THE ARCS ON EVERY CORE, WITH THE RESULT OF ONE. Each chain's curve is
     judged against the two faces as they are - the edges swapped in by the
@@ -22936,7 +23007,7 @@ def _arcs_speculate(shape, tol: float, memo: Optional[set], cost: List[int], thr
     judged again in place: same decisions, same order.
     Returns {chain key: True/False (which spline passed), None (refused)},
     or None (no pool, or the shape read back by the workers gives
-    different chains).
+    different chains). facts: takes what they measured (see snap_arcs).
     (it needs the memo: without one there are no keys, and nothing is
     sent to the workers)
     """
@@ -22950,7 +23021,7 @@ def _arcs_speculate(shape, tol: float, memo: Optional[set], cost: List[int], thr
     fd, path = tempfile.mkstemp(suffix=".refit.brep")
     os.close(fd)
     try:
-        if not _st(_BRepTools.BRepTools, "Write")(shape, path):
+        if not _st(_m("BinTools").BinTools, "Write")(shape, path):
             return None
         n_cands = len(cost)
         with open(path + ".pkl", "wb") as fh:
@@ -22967,7 +23038,9 @@ def _arcs_speculate(shape, tol: float, memo: Optional[set], cost: List[int], thr
             if part is None:
                 Log.debug("arcs: the workers read back different chains, judged here")
                 return None
-            for _, refused, passed in part:
+            for _, refused, passed, found in part:
+                if facts is not None:
+                    facts.update(found)
                 for k in refused:
                     spec[k] = None
                 for k, fair in passed:
@@ -23043,6 +23116,32 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
     vt_backup: Dict[int, float] = {}
     sliver = 0.0  # summed area between the replaced polylines and their curves
     meshes_ok = {}  # face -> it triangulated before its arcs (try_curve)
+    # ⚠️ WHAT NO TOLERANCE CHANGES IS MEASURED ONCE, BY WHOEVER GETS THERE FIRST. A chain beside a promoted one is judged
+    # again here (its vertex has grown), and on test25 those were 142 of 212: 320 s of one core on projections and areas the
+    # workers had just measured. They come back with the verdicts, each under all that goes into it, bit for bit (a value for
+    # any other input is never found); what a tolerance does change - BRepCheck, the mesher, the crossings - is done again.
+    facts: dict = {}
+
+    def fact(what: str, key: tuple, measure):
+        k = (what,) + key
+        if k not in facts:
+            facts[k] = measure()
+        return facts[k]
+
+    def face_tag(fi) -> tuple:
+        # the face, in this process and in the workers' alike. ⚠️ ITS SURFACE TO THE LAST BIT: read back from a file an axis
+        # is normalized again, 44 of test25's 124 surfaces came back a bit off, and pcurves projected on those differed
+        # by 3e-15 from a single core's (a B-spline's poles come back as they were: the dear projections are all theirs)
+        if fi not in tags:
+            srf = _st(BRep_Tool, "Surface")(topo.faces[fi])
+            q = [srf.Value(u_, v_) for u_ in (0.1, 0.3, 0.7, 1.9) for v_ in (0.2, 0.6, 0.9)]
+            if hasattr(srf, "Position"):
+                ax = srf.Position()
+                q += [ax.Location(), ax.Direction(), ax.XDirection(), ax.YDirection()]
+            tags[fi] = (fi, float(topo.areas[fi])) + tuple(c for p_ in q for c in (p_.X(), p_.Y(), p_.Z()))
+        return tags[fi]
+
+    tags: Dict[int, tuple] = {}
     n_faired = n_seam = n_join = n_over = 0
     new_keys: list = []  # chains refused in this call (the workers send them back)
     passed: list = []  # ...and (key, fair) of the curves that passed
@@ -23384,6 +23483,7 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
         buono = True
         worst = 0.0
         curve, c0, c1 = edge_curve(E)
+        made: Dict[int, tuple] = {}  # face -> all that its new area depends on
         for fi in facce:
             F_new = td_Face(rl.Apply(topo.faces[fi]))
             anchors, fwd = _arc_wire_anchor(F_new, E)
@@ -23393,7 +23493,7 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
                 break
             sp = arcsurf.get(fi)
             if sp is None:
-                sp = arcsurf[fi] = _ArcSurf(_st(BRep_Tool, "Surface")(topo.faces[fi]))
+                sp = arcsurf[fi] = _ArcSurf(_st(BRep_Tool, "Surface")(topo.faces[fi]), facts, face_tag(fi))
             placed = False
             for anc in anchors:
                 up, vp = anc if anc is not None else (None, None)
@@ -23411,6 +23511,7 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
                     continue
                 worst = max(worst, devp)
                 placed = True
+                made[fi] = face_tag(fi) + (topo.vpos[np.array(seq)].tobytes(), curve_points(curve, float(c0), float(c1), 17)[0].tobytes(), fwd, up, vp)
                 break
             if not placed:
                 buono = False
@@ -23448,16 +23549,16 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
                 # (each measured once: an area on a big B-spline face costs a
                 # fifth of a second - test15's arm, 1,400 of them in a pass)
                 ok_f = is_valid(F_new)
-                a_new = face_area(F_new) if ok_f else 0.0
+                a_new = a_int = fact("area", made[fi], lambda: face_area(F_new)) if ok_f else 0.0
                 a_old = topo.areas[fi]
                 if ok_f and abs(a_new - a_old) > crescent:
                     # (the default integral's own error, not the arc's: both
                     # measured again exactly - or, on a face too dear for
                     # that, the change alone: see EXACT_AREA_MAX_COST)
                     if face_area_exact_cost(topo.faces[fi]) <= EXACT_AREA_MAX_COST:
-                        a_old, a_new = face_area_exact(topo.faces[fi]), face_area_exact(F_new)
+                        a_old, a_new = fact("exact", face_tag(fi), lambda: face_area_exact(topo.faces[fi])), fact("exact", made[fi], lambda: face_area_exact(F_new))
                     else:
-                        d_ex = face_area_change_exact(topo.faces[fi], F_new)
+                        d_ex = fact("change", made[fi], lambda: face_area_change_exact(topo.faces[fi], F_new))
                         if d_ex is not None:
                             a_new = a_old + d_ex
                 if not ok_f or abs(a_new - a_old) > crescent or a_new < 0.5 * a_old:
@@ -23474,8 +23575,8 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
                 if face_surface_type(F_new) == _GeomAbs.GeomAbs_BSplineSurface:
                     mk = (id(topo), fi)
                     if mk not in meshes_ok:
-                        meshes_ok[mk] = _face_meshes(copy_shape(topo.faces[fi]), 2.0 * tol)
-                    if meshes_ok[mk] and not _face_meshes(copy_shape(F_new), 2.0 * tol):
+                        meshes_ok[mk] = _face_meshes(copy_shape(topo.faces[fi]), 2.0 * tol, area=float(topo.areas[fi]))
+                    if meshes_ok[mk] and not _face_meshes(copy_shape(F_new), 2.0 * tol, area=a_int):
                         Log.debug(f"  arc: {where}: face {fi} would no longer triangulate")
                         buono = False
                         break
@@ -23745,14 +23846,15 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
                 set_tolerance(td_Vertex(topo.vmap.FindKey(j + 1)), t)
             vt_backup.clear()
             done.clear()
-            out.append((ci, new_keys[k0:], passed[a0:]))
+            out.append((ci, new_keys[k0:], passed[a0:], dict(facts)))
+            facts.clear()
         return out
     if memo is not None and threads > 1 and len(cands) >= 64:
         # (a chain's checks cost about its length times the size of its two
         # faces - an area on a 2,800-edge flank is 2.3 s: the dearest go
         # first, one to a task, so none of them waits behind the others)
         cost = [len(cat) * (len(topo.f_edges[facce[0]]) + len(topo.f_edges[facce[1]])) for cat, _, facce in cands]
-        spec = _arcs_speculate(shape, tol, memo, cost, threads, seams)
+        spec = _arcs_speculate(shape, tol, memo, cost, threads, seams, facts)
 
     for cat, seq, facce in cands:
         one(cat, seq, facce)
@@ -23822,6 +23924,9 @@ def snap_arcs(shape, tol: float, title: str = "Arcs", memo: Optional[set] = None
            + f", {n_closed} closed rings, {n_split} pieces of split chains) · "
            f"edges {n0:,} -> {n1:,} · volume {100 * (v1 - v0) / max(abs(v0), 1e-12):+.4f}%"
            f"   [{time.perf_counter() - t0:.2f}s]")
+    # (a chord whose exact curve is a line is a chord again: not replaced by itself at every pass)
+    if memo is not None:
+        memo |= {k for k, _ in placed}
     return nuovo, fatti
 
 
@@ -25152,6 +25257,59 @@ def _sheet_cap(cap: float, sag: float) -> float:
     return max(cap, min(2.5 * cap, 1.5 * sag))
 
 
+def _merge_known_cones(regions: List[Region], topo: Topo, tol_fit: float, diag: float) -> List[Region]:
+    """
+    Neighbouring faces of the file that are pieces of one cone, made into one: axis, slope and apex the same to fitting
+    precision, and one cone within a hundredth of the tolerance on the vertices of both. The pieces stay in its
+    fallback, each with its own hint: converted one by one if the whole is refused. ⚠️ NOT THE HAND FIXES: two groups
+    the user marked are two faces.
+    """
+    regs: List[Optional[Region]] = list(regions)
+    owner = {i: k for k, R in enumerate(regs) if R.forced.row is not None and R.prim.kind == AXIAL and abs(R.prim.slope) > 1e-9 for i in R.faces}
+    pairs = set()
+    for fs in topo.e_faces if len(set(owner.values())) > 1 else ():
+        ks = sorted({owner[i] for i in fs if i in owner})
+        pairs.update(zip(ks, ks[1:]))
+    tol = min(max(2.0 * tol_fit, 1e-5 * diag), max(1e-5, 0.01 * tol_fit))
+
+    def one(ra, rb):
+        pa, pb = ra.prim, rb.prim
+        dot = float(pa.axis @ pb.axis)
+        if dot < 0.0:  # (the same cone, its axis the other way)
+            pb = Prim(AXIAL, pb.center, -pb.axis, pb.r0, -pb.slope)
+        if abs(dot) < math.cos(math.radians(0.05)) or abs(pa.slope - pb.slope) > max(1e-5, 0.02 * tol_fit):
+            return None
+        apex = [p.center - p.axis * (p.r0 / p.slope) for p in (pa, pb)]
+        if float(np.linalg.norm(apex[0] - apex[1])) > max(1e-5, 1e-5 * diag):
+            return None
+        union = sorted(set(ra.faces) | set(rb.faces))
+        P = np.vstack([topo.verts[i] for i in union])
+        # (a short sector's own apex is poorly told: the cone of both first, then either one's)
+        fits = [refit_exact(union, topo.verts, topo.norms, topo.areas, AXIAL, init=pa), *sorted((pa, pb), key=lambda p: _worst(p, P))]
+        p = next((p for p in fits if p is not None and _worst(p, P) <= tol), None)
+        if p is None:
+            return None
+        R = describe_region(p, topo, union)
+        R.closed_u = _boundary_winds(p, topo, union)  # (as for any face of the file: see known_regions)
+        R.coverage = 1.0 if R.closed_u else min(R.coverage, 0.97)
+        R.forced, R.repeated, R.note = ra.forced, True, "pieces of one cone, as the file tells them"
+        R.fobjs = [topo.faces[i] for i in union]
+        R.fallback = [q for r in (ra, rb) for q in r.fallback or [r]]
+        return R
+
+    refused = set()
+    while pairs - refused:
+        a, b = min(pairs - refused)
+        R = one(regs[a], regs[b])
+        if R is None:
+            refused.add((a, b))
+            continue
+        regs[a], regs[b] = R, None
+        pairs = {tuple(sorted(a if k == b else k for k in q)) for q in pairs if q != (a, b)}
+        refused = {q for q in refused if a not in q and b not in q}
+    return [R for R in regs if R is not None]
+
+
 def known_regions(topo, own: np.ndarray, tol_fit: float, max_edge_tol: float, eng, min_faces: int, allow_free: bool, threads: int, measure) -> List[Region]:
     """
     Phase K's regions: each known face still in two facets or more, whole, on the surface it lies on. In turn the exact
@@ -25227,7 +25385,10 @@ def known_regions(topo, own: np.ndarray, tol_fit: float, max_edge_tol: float, en
             loose.append((HINTS.index(R.forced), list(R.faces)))
         else:
             keep.append(R)
-    out = keep
+    diag = float(np.linalg.norm(topo.vpos.max(axis=0) - topo.vpos.min(axis=0)))
+    out = _merge_known_cones(keep, topo, tol_fit, diag)
+    if len(out) < len(keep):
+        Log.info(f'Known cone coalescing: {len(keep)} -> {len(out)} regions')
     if loose and allow_free:
         loose.sort(key=lambda x: -len(HINTS[x[0]].tris))
         # (each side of every triangle, by its two ends, and the known face it is of)
@@ -25246,7 +25407,7 @@ def known_regions(topo, own: np.ndarray, tol_fit: float, max_edge_tol: float, en
             j = np.minimum(np.searchsorted(key, want), len(key) - 1)
             return np.where(key[j] == want, side[j], -1)
 
-        prims = {HINTS.index(R.forced): R.prim for R in out}
+        prims = {HINTS.index(q.forced): R.prim for R in out for q in R.fallback or [R]}
         for g in range(len(HINTS)):  # (the flat faces that are one facet already)
             row = HINTS[g].row
             if g not in prims and row is not None and row[0] == 0:
@@ -25517,8 +25678,9 @@ def run_phase(
     # (a known face refused - on its quadric, a side of it too far off: eleven facets of test18 on a cone, three of
     # test20's, so few vertices can't tell which; on a sheet held at its border's curves, two of them crossing at a corner
     # 0.01 mm wide - as one sheet held at its vertices alone)
-    for R in list(regions) if is_k and allow_free else ():
-        if not R.status.startswith("rejected") or R.forced.row is None:
+    for R in regions + backs if is_k and allow_free else ():
+        # (a cone of several faces refused: each of them is in backs, on its own)
+        if not R.status.startswith("rejected") or R.forced.row is None or R.fallback:
             continue
         tp_ = eng.topo
         G = [tp_.face_index(f) for f in R.fobjs]
@@ -25539,6 +25701,10 @@ def run_phase(
     by_hint: Dict[int, List[Region]] = defaultdict(list)
     for R in regions:
         if getattr(R, "forced", None) is not None and not getattr(R, "superseded", False):
+            if is_k and R.fallback:  # (a cone of several faces of the file: all of them, or none - they are in backs)
+                for q in R.fallback if R.status == "OK" else ():
+                    by_hint[HINTS.index(q.forced)].append(R)
+                continue
             by_hint[HINTS.index(R.forced)].append(R)
     for g, Rs in sorted(by_hint.items()):
         h = HINTS[g]

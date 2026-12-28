@@ -930,6 +930,17 @@ still happens, but the file with the known faces is kept beside, as `<OUT>_known
     it by a hundredth of what they are off a plane, or all by a thousandth (the CAD's own type for 94-100% of the analytic area,
     2-12% of the free-form one taken for a quadric it is within microns of). refit's Phase K converts them.
     `python -c "import sys; sys.path.insert(0, 'tools'); import stl_order as s; print(s.faces(s.read('test/test0.stl')).max() + 1)"`
+  - [`tools/edge_model.py`](../tools/edge_model.py) — the CAD's faces from what their borders look like.
+    Where the order of the triangles tells nothing, `contours.py` gives the faces it found to forests of
+    decision trees (`edge_model.npz`) learned from parts with their CAD beside them: is this edge a
+    border, are these two regions one face. Walls one rule tells whole (an exact plane, a coarse
+    polygon, an ellipse) stay whole. Each part judged by a model that never saw its CAD, eight parts:
+    3,230 → 4,012 whole faces of 5,087, missed contours 4.7 → 2.0 m, false ones 6.7 → 2.6 m; `test4`
+    all of its 51. The files of the other exporters read by `stl_order.py` go through it too, trusting the
+    borders found there. It needs numba, and a minute once to compile; without it the contours are as before.
+  - `contours.py --cad` and the viewer's Check: the CAD face of each triangle is the one it lies on, and where the
+    file goes through the CAD's faces one after the other the runs settle the tangent borders. Triangles over 0.1 mm off
+    the CAD are left out. Ten parts with their CAD: 99.5-100% of the borders' length caught, 0-0.6% false.
   - [`tools/refit_contours.py`](../tools/refit_contours.py) — refit helped by contours. A mesh whose
     triangles tell the CAD's faces: one conversion with them (Phase K above). Any other: convert, take the
     hints above, convert again (the first output kept as `<OUT>_pass1.step`). On test12 whole CAD faces
