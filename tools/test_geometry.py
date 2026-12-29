@@ -122,6 +122,29 @@ def plane_mesh(noisy_from=None, noise=0.01, n=41, size=40.0):
     return P, np.vstack([np.column_stack([a, b, c]), np.column_stack([a, c, d])])
 
 
+class FusedFaces(unittest.TestCase):
+    def test_all_but_the_largest(self):
+        # B-spline 0 is faces 5 and 6, whole; plane 2 is faces 8 and 9
+        lab = np.array([5, 5, 5, 6, 8, 9, 3])
+        sf = np.array([0, 0, 0, 0, 2, 2, -1])
+        self.assertEqual(R.contours.fused_faces(lab, sf, [True, True, False], np.ones(7)), [6])
+
+    def test_not_where_whole_faces_dont_make_it_up(self):
+        # B-spline 1 holds face 7 whole and a part of face 4, most of which is on plane 0
+        lab = np.array([7, 4, 4])
+        sf = np.array([1, 1, 0])
+        self.assertEqual(R.contours.fused_faces(lab, sf, [False, True], np.array([1.0, 5, 9])), [])
+
+
+class SideFile(unittest.TestCase):
+    def test_in_temp_beside_the_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = R.side_file(os.path.join(d, "a.b.step"), "_pass1.step", make=False)
+            self.assertEqual(p, os.path.join(os.path.abspath(d), "temp", "a.b_pass1.step"))
+            self.assertFalse(os.path.isdir(os.path.dirname(p)))
+            self.assertTrue(os.path.isdir(os.path.dirname(R.side_file(os.path.join(d, "a.step"), ".contours.json"))))
+
+
 class AnalyzeMesh(unittest.TestCase):
     def test_clean_plane(self):
         info = R.analyze_mesh(*plane_mesh())
@@ -488,7 +511,7 @@ class PoolEnds(unittest.TestCase):
     def test_a_killed_parent_leaves_no_worker(self):
         import subprocess, time
         code = ("import sys, time; sys.path.insert(0, %r)\nimport refit as R\nif __name__ == '__main__':\n"
-                "    print(R._seed_pool(2).submit(R._worker_boot).result(), flush=True); time.sleep(60)\n") % os.path.dirname(os.path.abspath(R.__file__))
+                "    print(R._seed_pool(2).submit(R._worker_boot).result(), flush=True); time.sleep(60)\n") % os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with tempfile.TemporaryDirectory() as d:
             f = os.path.join(d, "parent.py")
             with open(f, "w") as fh:
@@ -632,7 +655,7 @@ class StlOrder(unittest.TestCase):
         self.assertAlmostEqual(float(row[7]), 404.5, delta=0.5)
 
     def test_on_the_mesh_read_by_occ(self):
-        import contours as C
+        C = R.contours
         m = C.Mesh(R.Topo(R.read_input(self.PATH)[0]))
         lab = C.file_faces(m, self.PATH)
         self.assertEqual(len(np.unique(lab)), 82)
@@ -641,8 +664,76 @@ class StlOrder(unittest.TestCase):
         self.assertLess(np.ptp(m.cent[lab == k][:, 2]), 1e-4)
 
     def test_only_an_stl(self):
-        import contours as C
+        C = R.contours
         self.assertIsNone(C.file_faces(None, "part.step"))
+
+
+class PackageState(unittest.TestCase):
+    """the modules of refit/ each have their own globals: what one changes and another reads goes through _set_state alone"""
+    DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "refit")
+
+    def test_cli_mesh_options_reach_the_io_module(self):
+        from unittest import mock
+        import refit.io as io
+        names = ("MESH_REPAIR", "MESH_CLOSE_HOLES", "MESH_SAG", "MESH_TURN", "MESH_DIGITS", "MESH_INFO", "MESH_ERR",
+                 "TOL_FACTOR", "UNIT", "UNIT_AUTO", "SEAMS", "HINTS", "KNOWN")
+        old, log = {k: getattr(R, k) for k in names}, (R.Log.level, R.Log.no_color)
+        try:
+            with mock.patch.dict(os.environ):   # (main sets the workers' variables too)
+                self.assertEqual(R.main(["--no-mesh-repair", "--close-holes", "0", "--check", "--no-color"]), 0)
+            self.assertFalse(io.MESH_REPAIR)
+            self.assertEqual(io.MESH_CLOSE_HOLES, 0)
+        finally:
+            R._set_state(**old)
+            R.Log.level, R.Log.no_color = log
+
+    def test_shared_run_state_updates_consumers(self):
+        import importlib
+
+        io = importlib.import_module("refit.io")
+        phase_a = importlib.import_module("refit.phase_a")
+        segmentation = importlib.import_module("refit.segmentation")
+        phases = importlib.import_module("refit.phases")
+
+        old = R.TOL_FACTOR, R.MESH_DIGITS, R.MESH_ERR
+        try:
+            R._set_state(TOL_FACTOR=1.7, MESH_DIGITS=5, MESH_ERR=2e-4)
+            self.assertEqual((phase_a.TOL_FACTOR, segmentation.MESH_DIGITS, phases.MESH_DIGITS), (1.7, 5, 5))
+            self.assertEqual((io.MESH_ERR, R.MESH_ERR), (2e-4, 2e-4))
+        finally:
+            R._set_state(TOL_FACTOR=old[0], MESH_DIGITS=old[1], MESH_ERR=old[2])
+
+    def test_shared_globals_change_through_set_state_only(self):
+        import ast
+        state, stores, reads = set(), [], {}
+        for name in sorted(os.listdir(self.DIR)):
+            if not name.endswith(".py") or name in ("__init__.py", "deps.py"):
+                continue
+            with open(os.path.join(self.DIR, name), encoding="utf-8") as fh:
+                tree = ast.parse(fh.read())
+            for n in ast.walk(tree):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                    reads.setdefault(n.id, set()).add(name)
+                if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_set_state":
+                    state |= {k.arg for k in n.keywords}
+                if isinstance(n, ast.FunctionDef):
+                    told = {x for g in ast.walk(n) if isinstance(g, ast.Global) for x in g.names}
+                    stores += [(name, n.name, x.id, x.id in told) for x in ast.walk(n) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)]
+        self.assertIn("MESH_ERR", state)
+        self.assertEqual([x for x in sorted(state) if not hasattr(R, x)], [])
+        # (without `global` too: a local of that name, and nobody sees the change)
+        self.assertEqual([w for w in stores if w[2] in state or w[3] and reads.get(w[2], set()) - {w[0]}], [])
+
+    def test_the_cache_key_reads_every_module(self):
+        from unittest import mock
+        import refit.segmentation as seg
+        seen, real = [], open
+        with mock.patch("builtins.open", side_effect=lambda p, *a, **k: (seen.append(os.path.basename(str(p))), real(p, *a, **k))[1]):
+            seg._code_hash()
+        self.assertLessEqual({"segmentation.py", "primitives.py", "engine.py", "io.py"}, set(seen))
+
+    def test_one_blas_thread(self):
+        self.assertTrue(os.environ.get("OPENBLAS_NUM_THREADS"))
 
 
 class EdgeModel(unittest.TestCase):
@@ -652,10 +743,10 @@ class EdgeModel(unittest.TestCase):
 
     def setUp(self):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import contours, stl_order
+        import stl_order
         if stl_order.nb is None:
             self.skipTest("no numba")
-        self.ct, self.so = contours, stl_order
+        self.ct, self.so = R.contours, stl_order
 
     def test_every_face_of_a_mesh_in_no_order(self):
         # (test4's triangles are in no exporter's order; its CAD has 51 faces, extract() alone finds 48)
@@ -785,7 +876,7 @@ class KnownFaces(StlOrder):
     """the faces told by the file as refit's regions (refit.known_faces)"""
 
     def known(self):
-        import contours as C
+        C = R.contours
         sh = R.read_input(self.PATH)[0]
         topo = R.Topo(sh)
         return sh, topo, *C.file_faces(C.Mesh(topo), self.PATH, surfaces=True)
@@ -1010,7 +1101,7 @@ class Slivers(unittest.TestCase):
             with open(path, "w") as fh:
                 fh.write("the file")
             self.assertEqual(self.turns(part, back, path), (None, 2))
-            self.assertTrue(os.path.isfile(os.path.join(d, "a_known.step")))
+            self.assertTrue(os.path.isfile(os.path.join(d, "temp", "a_known.step")))
 
     def test_slivers_alone_dont_lose_the_part(self):
         # a sliver that stays broken as flat triangles too: the part is kept

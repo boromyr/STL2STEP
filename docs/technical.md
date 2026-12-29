@@ -65,8 +65,8 @@ python viewer/server.py part.stl     # with part.stl already open
 
 opens a desktop window (pywebview: a normal Windows window drawn by the system's WebView2, the way
 Tauri apps are; three.js comes from a CDN) where you pick a mesh, set the tolerances, run `refit.py` with its log streamed live, and look at
-the result: input mesh, converted STEP and, when there is one, the `<name>_original.step` CAD, side
-by side. Faces are coloured by surface type (the triangles still left from the mesh in yellow), the
+the result: input mesh, converted STEP and, when there is one, the `<name>_original.step` CAD
+(beside the mesh or in an `_original` folder there), side by side. Faces are coloured by surface type (the triangles still left from the mesh in yellow), the
 B-Rep edges can be coloured by curve type, hovering a face shows its type, radius or angles and
 area, and the panel compares face and edge counts with the original CAD. The command it runs is
 shown in the page and is exactly what you'd type; the line under it warns when the output file
@@ -660,7 +660,7 @@ are reported but left in.
   56 planes of mesh, its twins whole). `test17`: default sequence 284 → 234 faces (window rows of
   mesh gone), `-a -c -a 0.005` 488 → 488, `-c` unchanged, deviation 0.0615/0.0562 → 0.0591/0.0562,
   circles 185 → 171 (the slanted rounds' end arcs, now B-spline sections); edge length off the mesh's
-  contours by up to a facet (`tools/contours.py --step`) 267.7 → 250.8 mm, at each window about
+  contours by up to a facet (`refit/contours.py --step`) 267.7 → 250.8 mm, at each window about
   halved; the 13-part suite unchanged.
 - **Five windows, one bottom each.** `test17`'s five windows are copies of one mesh, and their
   bottoms still came out three ways. On two of them a strip one facet wide across the bottom fitted
@@ -855,15 +855,17 @@ that breaks later; the arcs are made again, without those on a broken face's bor
 something to change. Slivers that stay broken all the same are left in the file, and the log says so.
 Before, the part was converted again by the geometry: `test19` with `-a -c -a` took 36 minutes and
 rebuilt 536 of the CAD's 1,385 faces whole, now 9 minutes and 1,313. If a broader face stays broken that
-still happens, but the file with the known faces is kept beside, as `<OUT>_known.step`.
+still happens, but the file with the known faces is kept beside, as `temp/<OUT>_known.step`.
 
 ## Repository layout
 
-- [`refit.py`](../refit.py) — the main tool, run directly from the repo root.
+- [`refit.py`](../refit.py) — the main tool, run directly from the repo root; its docstring is the full guide.
+- [`refit/`](../refit) — the code behind it, one module per stage. [`refit/contours.py`](../refit/contours.py) also
+  runs by itself (`python -m refit.contours ...`), described with the tools below.
 - [`Refit Viewer.pyw`](../Refit%20Viewer.pyw) — double-click launcher for the viewer (no console).
 - [`viewer/`](../viewer) — the local viewer (`python viewer/server.py`, see above).
 - [`tools/`](../tools) — QA, analysis and debug scripts, all run from the repo root
-  (e.g. `python tools/qa.py ...`); each imports `refit.py` by locating it relative to its own path,
+  (e.g. `python tools/qa.py ...`); each imports `refit` by locating it relative to its own path,
   so the repo can be moved around freely as long as this layout is kept:
   - [`tools/qa.py`](../tools/qa.py) — checks an output against its input mesh: exact two-sided deviation
     (output → mesh and mesh → output, so holes in the output show up too), validity, free edges,
@@ -877,7 +879,7 @@ still happens, but the file with the known faces is kept beside, as `<OUT>_known
   - [`tools/cadcmp.py`](../tools/cadcmp.py) — compares an output face by face with the CAD file the mesh
     came from: faces reproduced one to one, split or of the wrong type, radii and angles, mesh left
     over, polylines where the CAD has a curve. `python tools/cadcmp.py test/test10_original.step test/test10.step -v`
-  - [`tools/contours.py`](../tools/contours.py) — the CAD's edges read from the mesh alone (creases,
+  - [`refit/contours.py`](../refit/contours.py) — the CAD's edges read from the mesh alone (creases,
     jumps in facet size, changes of the tessellation's pattern: also between tangent faces, where no
     angle shows), closed into a network, the triangles between them grouped into faces. With
     `--cad ORIG.step` measured against the true CAD; with `--step OUT.step` it checks that a
@@ -890,7 +892,7 @@ still happens, but the file with the known faces is kept beside, as `<OUT>_known
     together by `grow_axial`: the largest face on a cylinder or cone takes every neighbour whose vertices
     lie on that same surface, and faces too small to fit alone join when together they are one
     cylinder or cone (test9's lettered wall, r 271 mm: 35 faces → 1).
-    `python tools/contours.py test/test17.STL --step test/test17.step --near 20.2,-7.35,7.5,4 --png c.png`
+    `python -m refit.contours test/test17.STL --step test/test17.step --near 20.2,-7.35,7.5,4 --png c.png`
     With `--step OUT.step --hints H.json` it writes refit's hints for the faces it finds whole that the
     conversion cut into pieces (`Contours.hints`): a face one plane, cylinder or cone holds within 5 µm
     always (of 6 triangles at least, or fewer large ones whose 7+ vertices lie on the cylinder or cone
@@ -942,7 +944,7 @@ still happens, but the file with the known faces is kept beside, as `<OUT>_known
     the CAD are left out. Ten parts with their CAD: 99.5-100% of the borders' length caught, 0-0.6% false.
   - [`tools/refit_contours.py`](../tools/refit_contours.py) — refit helped by contours. A mesh whose
     triangles tell the CAD's faces: one conversion with them (Phase K above). Any other: convert, take the
-    hints above, convert again (the first output kept as `<OUT>_pass1.step`). On test12 whole CAD faces
+    hints above, convert again (the first output kept as `temp/<OUT>_pass1.step`). On test12 whole CAD faces
     943 → 969 and false edges 5.1 → 3.1 m at the same largest tolerance; test12_foro 503 → 278 faces;
     test18, test15 a few faces fewer with their cylinders and tori kept; test0, 4, 13 untouched; test9
     1041 → 526 (its coarse r 250-400 mm cylinders and chamfer cones, three strips each, one face each -
@@ -973,7 +975,7 @@ still happens, but the file with the known faces is kept beside, as `<OUT>_known
     where the file tells the faces). In the viewer every conversion is with contours but **Only A**;
     **Refine with contours** shows under the Convert button for one that was made without.
   - other scripts (`align.py`, `cadfit.py`, `cadinfo.py`, `extra.py`, `icp.py`, `leak.py`,
-    `mancanti.py`, `mkmix.py`, `rbrep.py`, `segnali.py`) — analysis and debug tools
+    `mancanti.py`, `mkmix.py`, `rbrep.py` (needs matplotlib), `segnali.py`) — analysis and debug tools
     used during development.
 - [`test/`](../test) — `test0.stl` … `test18.stl`, the test meshes (`test0` the simplest). `test0`, `test4`, `test10`,
   `test12`, `test13` and `test14` come with the CAD file they were exported from

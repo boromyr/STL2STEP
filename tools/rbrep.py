@@ -3,10 +3,13 @@
 import sys, os, numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import matplotlib; matplotlib.use("Agg")
+import refit as R  # first: it may start this script again on the Python in .deps/
+try:
+    import matplotlib; matplotlib.use("Agg")
+except ImportError:
+    sys.exit(f'rbrep.py needs matplotlib:  "{sys.executable}" -m pip install matplotlib')
 import matplotlib.pyplot as plt
 from matplotlib.collections import PolyCollection, LineCollection
-import refit as R
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.BRep import BRep_Tool
 from OCP.TopLoc import TopLoc_Location

@@ -5,8 +5,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import refit as R
 from align import tri_of
-from icp import align, closest_on_tris
-from trama3 import load_brep
+from icp import align, closest_on_tris, load_brep
 
 shA = R.read_input(sys.argv[1])[0]
 shB = load_brep(sys.argv[2])

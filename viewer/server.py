@@ -6,7 +6,7 @@ A small web app (Python standard library + three.js in the page) that:
 
   * lists the .stl / .step files in test/ and next to refit.py (or opens any other one),
   * shows the input mesh and the converted STEP side by side (and the
-    <name>_original.step CAD, when there is one), with the faces coloured by
+    <name>_original.step CAD, when there is one beside it or in _original/), with the faces coloured by
     surface type, the B-Rep edges, the triangles still left from the mesh,
   * launches refit.py with the chosen options and streams its log live.
 
@@ -464,11 +464,11 @@ def stl_info(path):
 
 
 # =============================================================================
-# Contours: the CAD's edges read from the mesh alone (tools/contours.py)
+# Contours: the CAD's edges read from the mesh alone (refit/contours.py)
 # =============================================================================
 # Per triangle of the FILE (the page draws the file's triangles as they are):
 # the face contours.py groups it into; and the contour segments. With the
-# <name>_original.step beside it, also measured against the true CAD (aligned
+# <name>_original.step (original_cad), also measured against the true CAD (aligned
 # by ICP): each segment caught / false, the CAD's edges no contour found
 # (missed), and the totals - as `contours.py MESH --cad ORIG`.
 _CONTOURS = {}
@@ -481,11 +481,8 @@ def contours_bytes(stl, cad=None):
             return _CONTOURS[key]
     t0 = time.perf_counter()
     R = refit_module()
-    tools = os.path.join(ROOT, "tools")
-    if tools not in sys.path:
-        sys.path.insert(0, tools)
     level = R.Log.level
-    import contours as C
+    C = R.contours
     R.Log.level = 100                    # (quiet while it runs - refit's log is the conversions')
     with _OCC_lock:
         try:
@@ -512,7 +509,7 @@ def contours_bytes(stl, cad=None):
                              caughtLength=r["caught_len"] / max(r["cad_len"], 1e-300),
                              falseLength=r["false_len"], cadLength=r["cad_len"])
         finally:
-            R.Log.level = level          # (contours.py silences refit's log on import)
+            R.Log.level = level          # (the module is shared)
     ks = np.nonzero(show)[0]
     seg = np.empty((2 * len(ks), 3), dtype=np.float32)
     seg[0::2] = c.P0[ks]
@@ -874,7 +871,7 @@ def _fit_preview(tris, kind, diag):
     a = np.linalg.norm(n, axis=1)
     norms = n / np.maximum(a, 1e-300)[:, None]
     areas = 0.5 * a
-    tol = R.auto_tol(diag) if hasattr(R, "auto_tol") else max(2e-4, 1e-5 * diag)
+    tol = R.size_tol(diag)  # (not auto_tol: its factor is that of the last mesh read, maybe another part's)
     with _OCC_lock:
         p = R.fit_hint_quadric(kind, verts, norms, areas, list(range(len(tris))), tol)
     if p is None:
@@ -977,7 +974,7 @@ class Job:
 
     def state(self, since=0):
         out_ok = self.rc == 0 and os.path.isfile(self.output)
-        rep = os.path.splitext(self.output)[0] + "_report.txt"
+        rep = refit_module().side_file(self.output, "_report.txt", make=False)
         return {
             "id": self.id,
             "cmd": self.cmd,
@@ -1017,9 +1014,22 @@ def source_mesh(step_path):
     return None
 
 
+def original_cad(path):
+    """The CAD a mesh or a conversion of it comes from: <name>_original.step beside it or in the _original folder there,
+    None if there is none"""
+    d, b = os.path.split(os.path.splitext(path)[0])
+    for suf in ("_refit", "_phaseA", "_original"):
+        if b.endswith(suf):
+            b = b[: -len(suf)]
+    for p in (os.path.join(d, b + "_original.step"), os.path.join(d, "_original", b + "_original.step")):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
 def with_contours(out):
     """whether the output was made with contours: refit.py writes its hints file after it"""
-    hints = os.path.splitext(out)[0] + ".contours.json"
+    hints = refit_module().side_file(out, ".contours.json", make=False)
     return os.path.isfile(out) and os.path.isfile(hints) and os.path.getmtime(hints) >= os.path.getmtime(out)
 
 
@@ -1121,15 +1131,10 @@ class Handler(BaseHTTPRequestHandler):
                 p = resolve(q.get("path"))
                 args = shlex.split(q.get("args", ""), posix=True)
                 out = resolve(q["output"]) if q.get("output") else default_output(p, args)
-                stem = os.path.splitext(p)[0]
-                for suf in ("_refit", "_phaseA", "_original"):
-                    if stem.endswith(suf):
-                        stem = stem[: -len(suf)]
-                orig = stem + "_original.step"
                 return self._send(200, {
                     "output": out if (os.path.isfile(out) and out != p) else None,
                     "contours": with_contours(out),
-                    "original": orig if os.path.isfile(orig) else None,
+                    "original": original_cad(p),
                     "mesh": source_mesh(p) if p.lower().endswith((".step", ".stp")) else None,
                 })
             if u.path == "/api/default-output":

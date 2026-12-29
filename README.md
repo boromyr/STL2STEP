@@ -139,7 +139,7 @@ The defaults suit most parts. These are the options you are most likely to need:
 | `--close-holes N` | Close mesh holes of up to `N` edges (default: 10; `0` closes none) |
 | `--no-contours` | Convert once, without looking for the original CAD faces |
 | `--hints FILE` | Apply the face corrections saved by the viewer |
-| `--report` | Write a report with the outcome of every region |
+| `--report` | Write a report with the outcome of every region (`temp/<name>_report.txt`) |
 | `--check` | Check the environment and exit |
 
 Run `python refit.py --help` for the full list.
@@ -167,6 +167,8 @@ If a surface comes out in several pieces, you can tell Refit what it is:
 
 The corrections are saved next to the mesh as `<name>.hints.json`.
 
+Whatever else a conversion writes (report, log, contour hints, intermediate models) goes in a `temp` folder beside the output; it can be deleted.
+
 ## How it works
 
 1. **Check and repair** the mesh.
@@ -189,7 +191,8 @@ The [technical reference](docs/technical.md) covers the phases, tolerances and o
 
 | Path | Contents |
 | --- | --- |
-| [`refit.py`](refit.py) | The converter |
+| [`refit.py`](refit.py) | The command, with the full guide in its docstring |
+| [`refit/`](refit) | The converter's code, one module per stage |
 | [`viewer/`](viewer), [`Refit Viewer.pyw`](Refit%20Viewer.pyw) | Desktop viewer and its launcher |
 | [`tools/`](tools) | Quality checks, CAD comparison and analysis scripts |
 | [`test/`](test) | Example meshes |

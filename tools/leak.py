@@ -10,8 +10,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import refit as R
 from align import tri_of, best_transform, point_tri_dist
-from icp import align, closest_on_tris
-from trama3 import load_brep
+from icp import align, closest_on_tris, load_brep
 from collections import defaultdict
 
 

@@ -277,7 +277,7 @@ table.stats tr.gap td { padding-top: 10px; }
       <button data-disp="mesh">Triangles</button>
       <button id="flatbtn" title="Unlit: every face its own colour, no shading">Flat</button>
       <span class="sep"></span>
-      <button id="ctrbtn" title="Mesh: the CAD's edges read from the triangles (tools/contours.py) - the contours orange, the faces between them coloured (K)">Contours</button>
+      <button id="ctrbtn" title="Mesh: the CAD's edges read from the triangles (refit/contours.py) - the contours orange, the faces between them coloured (K)">Contours</button>
       <button id="chkbtn" title="Contours against the original CAD (<name>_original.step, aligned): caught green, false red, missed blue">Check</button>
       <span class="sep"></span>
       <button data-color="type" class="on" title="Faces coloured by surface type">Type</button>
@@ -339,7 +339,7 @@ table.stats tr.gap td { padding-top: 10px; }
     <div id="cmd" title="Click to copy"></div>
     <div id="cmdnote"></div>
     <button class="big" id="go" disabled>Convert to STEP</button>
-    <button class="big" id="refine" title="The conversion shown, refined: the faces of the mesh it cut into pieces (tools/contours.py) converted again as hints - the second pass only; the one shown is kept as &lt;name&gt;_pass1.step. An STL written by Fusion or Inventor is converted anew instead, with the faces its triangles tell">Refine with contours</button>
+    <button class="big" id="refine" title="The conversion shown, refined: the faces of the mesh it cut into pieces (refit/contours.py) converted again as hints - the second pass only; the one shown is kept as temp/&lt;name&gt;_pass1.step. An STL written by Fusion or Inventor is converted anew instead, with the faces its triangles tell">Refine with contours</button>
     <button class="big" id="cancel">Cancel</button>
     <div id="runstate">
       <div class="top"><div class="spin" id="runspin"></div><div class="ph" id="runphase"></div><div class="tm" id="runtime"></div></div>
@@ -616,7 +616,7 @@ const S = {
   files: [], input: null, paths: { input: null, output: null, cad: null },
   models: { input: null, output: null, cad: null }, tab: "input",
   disp: { shaded: true, edges: true, mesh: false }, color: "type", flat: false,
-  // contours of the mesh (tools/contours.py): on = shown; check = against the original CAD
+  // contours of the mesh (refit/contours.py): on = shown; check = against the original CAD
   ctr: { on: false, check: false },
   isolate: null, hover: -1, job: null, fitted: null,
   // hand fixes: on = picking mode; sel = faces picked (of the STEP shown);
@@ -833,7 +833,7 @@ function applyDisplay(m) {
 }
 
 // ---------------------------------------------------------------- contours (mesh)
-// The CAD's edges as tools/contours.py reads them from the triangles: the server
+// The CAD's edges as refit/contours.py reads them from the triangles: the server
 // computes them once per file (and, with Check, against <name>_original.step).
 const CTR_COLORS = [new THREE.Color("#ff7a1a"), new THREE.Color("#22c55e"), new THREE.Color("#ff2d2d"), new THREE.Color("#2f7bff")];
 const CTR_NAMES = ["contour", "caught", "false", "missed"];
@@ -897,7 +897,7 @@ function updateCtrUI() {
   $("#ctrbtn").disabled = !stl;
   $("#chkbtn").disabled = !stl || !S.paths.cad;
   $("#chkbtn").title = S.paths.cad ? "Contours against the original CAD (" + base(S.paths.cad) + ", aligned): caught green, false red, missed blue"
-    : "Check: needs <name>_original.step beside the mesh";
+    : "Check: needs <name>_original.step beside the mesh or in its _original folder";
   $("#ctrbtn").classList.toggle("on", S.ctr.on);
   $("#chkbtn").classList.toggle("on", S.ctr.on && S.ctr.check);
 }
@@ -1322,11 +1322,11 @@ function setHints(st) {
   repaintOutput();
   updateCmd();
 }
-// The contours hints of the last --contours run (<out>.contours.json, after the hand fixes in it) with their outcome:
+// The contours hints of the last --contours run (temp/<out>.contours.json, after the hand fixes in it) with their outcome:
 // refit.py numbers them all in its "Hand fix N" lines
 async function loadCtrHints(out, res) {
   try {
-    const r = await fetch("/api/text?path=" + encodeURIComponent(out.replace(/\.[^.\\/]+$/, "") + ".contours.json"));
+    const r = await fetch("/api/text?path=" + encodeURIComponent(out.replace(/([^\\/]+)\.[^.\\/]+$/, "temp/$1.contours.json")));
     if (!r.ok) return [];
     const gs = (JSON.parse(await r.text()).groups || []).map((g, k) => ({ ...g, res: res[k + 1] }));
     // (the refused first: those are the ones to look at)

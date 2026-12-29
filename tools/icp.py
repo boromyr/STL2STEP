@@ -6,6 +6,20 @@ import refit as R
 from align import tri_of, best_transform
 
 
+def load_brep(path):
+    """The shape in a .brep file (OpenCascade's own format), or in any file refit reads (.stl, .step)."""
+    if os.path.splitext(path)[1].lower() != ".brep":
+        return R.read_input(path)[0]
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepTools import BRepTools
+    from OCP.TopoDS import TopoDS_Shape
+
+    shape = TopoDS_Shape()
+    if not os.path.isfile(path) or not BRepTools.Read_s(shape, path, BRep_Builder()) or shape.IsNull():
+        sys.exit(f"Can't read {path}")
+    return shape
+
+
 def _pt_tri(P, a, b, c):
     """(distance, closest point) of each point P[i] from the triangle a[i] b[i] c[i]"""
     ab, ac = b - a, c - a

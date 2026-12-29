@@ -9,16 +9,16 @@ faces the conversion cut into pieces, convert again with those as hints:
 
 1. refit.py MESH -o OUT ...                     the plain conversion
 2. contours.py MESH --step OUT --hints H        the faces contours.py reads from the mesh (whole) that the conversion
-                                                cut (see Contours.hints): written beside OUT, <OUT>.contours.json
+                                                cut (see Contours.hints): written beside OUT, temp/<OUT>.contours.json
 3. refit.py MESH -o OUT --hints H ...           again with them (a --hints file given is kept: its groups first)
 
 Nothing to hint -> the first conversion stays; with a second one not valid, or with a tenth more faces, too. The first
-one is kept as <OUT>_pass1.step.
+one is kept as temp/<OUT>_pass1.step.
 Without --from the three steps are one process: refit.py --contours (see _contours_pass there), which reads the mesh
 and makes the first Phase A once, and gets the second conversion's first segmentation from its cache - the same files
 as three processes, byte for byte (test0, test4, test10, test13, 27/11/2026).
 --from FIRST.step: a conversion of MESH already made (the viewer's "Refine with contours") is the first: steps 2-3
-only, half the time. --from OUT where OUT is this script's own second pass: its <OUT>_pass1.step is the first.
+only, half the time. --from OUT where OUT is this script's own second pass: its temp/<OUT>_pass1.step is the first.
 Measured 20/11/2026 against the true CAD (whole faces / CAD edges caught / false contours / faces):
   test12  943 -> 969 / 89.6 -> 89.8% / 5128 -> 3139 mm / 2811 -> 2276, largest tolerance the same (0.12 mm)
   test12_foro (the hexagonal hole) 54 -> 59 / 64.6 -> 64.6% / 1498 -> 995 mm / 503 -> 278
@@ -58,9 +58,10 @@ def main(argv=None):
     if "--hints" in rest:
         i = rest.index("--hints"); user_hints = rest[i + 1]; del rest[i:i + 2]
     out = out or os.path.splitext(mesh)[0] + ".step"
-    base = os.path.splitext(out)[0]
     run = lambda extra: subprocess.call([sys.executable, REFIT, mesh, "-o", out] + rest + extra)
-    p1, hf = base + "_pass1.step", base + ".contours.json"
+    sys.path.insert(0, os.path.dirname(HERE))
+    import refit as R
+    p1, hf = R.side_file(out, "_pass1.step"), R.side_file(out, ".contours.json")
 
     def stamp():
         """out's size and mtime: written into the hints file once the second pass made it"""
@@ -77,9 +78,9 @@ def main(argv=None):
         except (OSError, ValueError):
             pass
 
-    sys.path.insert(0, HERE); sys.path.insert(0, os.path.dirname(HERE))
     if first:
-        import contours as C
+        C = R.contours
+        R.Log.level = 100
         if C.file_tells(mesh):
             print("== refit_contours: the file's triangles tell the CAD's faces: one conversion with them, --from isn't needed", flush=True)
             first = None

@@ -38,18 +38,18 @@ false contours: test4 97/98%/4 mm, test0 99/98%/6 mm, test10 98/99%/2 mm, test13
 test14 91/90%/2.8 m (the version before 18/11/2026: 28-35% whole, 47-92% caught, 6.4 and 19.8 m false on 12 and 14).
 Every threshold was tried on all six: what helped four and hurt test12/14 was left out.
 
-  python tools/contours.py MESH.stl                       the network and its faces
-  python tools/contours.py MESH.stl --cad ORIG.step       measured against the true CAD (aligned by
+  python -m refit.contours MESH.stl                       the network and its faces
+  python -m refit.contours MESH.stl --cad ORIG.step       measured against the true CAD (aligned by
                                                           ICP): edges caught / false, faces whole /
                                                           split / merged with another
-  python tools/contours.py MESH.stl --step OUT.step       does a conversion's every edge lie on a mesh
+  python -m refit.contours MESH.stl --step OUT.step       does a conversion's every edge lie on a mesh
                                                           contour? An edge off them is a face boundary
                                                           in the wrong place (a row of facets given to
                                                           the neighbour: test17's arches, 13/11); a
                                                           strong contour no edge covers is a face
                                                           across a crease. Worst ones listed with
                                                           where they are and the faces they part.
-  python tools/contours.py MESH.stl --step OUT.step --hints H.json
+  python -m refit.contours MESH.stl --step OUT.step --hints H.json
                                                           the faces found here whole that the
                                                           conversion cut into pieces, as refit's
                                                           hints (refit.py --hints H.json; all three
@@ -68,7 +68,7 @@ Every threshold was tried on all six: what helped four and hurt test12/14 was le
   (the second positional argument, if a .step, is --cad: the old usage)
 
 As a module:
-  import contours as C
+  from refit import contours as C
   c = C.Contours.from_file("part.stl")      # or C.Contours(topo, "part.stl") on a refit.Topo of it
   c.labels                                  # face label per triangle (c.by_order: told by the file's order)
   c.polylines()                             # the contours as chains of mesh vertices
@@ -80,12 +80,10 @@ import sys, os, math, json, argparse
 import numpy as np
 from collections import defaultdict, Counter
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, _HERE)
-sys.path.insert(0, os.path.dirname(_HERE))
+_TOOLS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools")
+if _TOOLS not in sys.path:
+    sys.path.insert(0, _TOOLS)
 import refit as R
-
-R.Log.level = 100
 
 
 # --- the scores ---------------------------------------------------------------------------------
@@ -985,6 +983,28 @@ def merge_copies(m, lab, tol=FIT_TOL):
     if not par:
         return lab
     return np.array([find(int(x)) for x in lab.tolist()])
+
+
+def fused_faces(labels, sf, spline, areas):
+    """
+    The faces the conversion fused: where whole faces of ours, two or more, make up one B-spline of it (sf: its face per
+    triangle), all of them but the largest, which is what the hints leave. ⚠️ On the parts with their CAD none of those
+    B-splines was one face of it, and ours nearly all were: test4's chamfer has a strip of 0.69 mm2 on each side, parted
+    from it where the first conversion had cut the strip, lost in it on the other.
+    """
+    on = defaultdict(list)
+    for l in np.unique(labels).tolist():
+        ts = np.nonzero(labels == l)[0]
+        q = sf[ts]
+        p = int(np.bincount(q[q >= 0]).argmax()) if (q >= 0).any() else -1
+        A = float(areas[ts].sum())
+        if p >= 0 and spline[p] and float(areas[ts[q == p]].sum()) >= HINT_COVER * A:
+            on[p].append((A, l))
+    out = []
+    for p, ls in on.items():
+        if len(ls) > 1 and sum(A for A, _ in ls) >= HINT_COVER * float(areas[sf == p].sum()):
+            out += [l for _, l in sorted(ls)[:-1]]
+    return out
 
 
 def spline_unions(m, lab, sf, spline, tol=FIT_TOL):
@@ -3490,6 +3510,17 @@ class Contours:
                 continue
             out.append(auto_hint(l, ts, s) if kind == "auto" else
                        dict(type=kind, label=f"contours face {l}", points=self.cents[ts].tolist(), areas=self.areas[ts].tolist(), max_dev=HINT_DEV))
+        hinted = {tuple(q) for h in out for q in h["points"]}
+        # (self.labels: spline_unions has made them one in lab)
+        for l in fused_faces(self.labels, sf, spline, self.areas):
+            ts = np.nonzero(self.labels == l)[0]
+            if len(ts) < min_tris or any(tuple(q) in hinted for q in self.cents[ts].tolist()):
+                continue
+            s = _surfaces(m, ts, scan=True)
+            if s[0][0] < FIT_TOL:
+                out.append(dict(type="plane", label=f"contours face {l}", points=self.cents[ts].tolist(), areas=self.areas[ts].tolist(), max_dev=HINT_DEV))
+            elif len(s) > 1 and s[1][0] < FIT_TOL:
+                out.append(auto_hint(l, ts, s))
         return out
 
 
@@ -3812,6 +3843,7 @@ def main(argv=None):
     ap.add_argument("--json", help="everything measured")
     ap.add_argument("--worst", type=int, default=15, help="how many edges off the contours to list")
     a = ap.parse_args(argv)
+    R.Log.level = 100               # (only what is measured here is printed)
     if a.orig and not a.cad:
         if not a.orig.lower().endswith((".step", ".stp")):
             ap.error("the second argument is the true CAD, a .step")
