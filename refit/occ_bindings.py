@@ -135,6 +135,7 @@ GeomAbs_Circle = _GeomAbs.GeomAbs_Circle
 GeomAbs_Ellipse = _GeomAbs.GeomAbs_Ellipse
 GProp_GProps = _GProp.GProp_GProps
 BRepCheck_Analyzer = _BRepCheck.BRepCheck_Analyzer
+BRepCheck_Wire = _BRepCheck.BRepCheck_Wire
 TopoDS_Compound = _TopoDS.TopoDS_Compound
 TopoDS_Shell = _TopoDS.TopoDS_Shell
 TopoDS_Face = _TopoDS.TopoDS_Face

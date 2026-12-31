@@ -37,6 +37,7 @@ HINTS: Optional[List["Hint"]] = None
 HINT_MAX_DEV = 5.0
 # refit/contours.py's "auto" hints: a plane, cylinder or cone within this (mm, its FIT_TOL) before a free-form patch
 HINT_NEAR = 5e-3
+HINT_END = 0.12  # ... the surface it names holds the facets but this share of their area, those within 3 x HINT_NEAR
 HINT_SHEET_FACETS = 200  # a contours hint nothing else holds: fit_sheet on up to this many facets (coarse faces: fit_fill has the fine ones)
 HINT_FACET_SLACK = 2.0  # a hint's analytic piece may sag below its facets up to this x Engine.facet_cap
 
@@ -174,6 +175,28 @@ def _hint_owner(n: int, rings_of, cents: np.ndarray, radii: np.ndarray, normals,
         else:
             out[j] = int(np.argmax(np.bincount(gi, minlength=len(HINTS))))
     return out
+
+
+def hint_borders(V, fv, e_faces) -> np.ndarray:
+    """
+    per edge of a shape made of the input's triangles, whether it parts two of contours' hints, or one from the rest.
+
+    ⚠️ A FACET OVER THE BORDER SPOILS BOTH FACES. Phase A's facets come from flatness alone, and next to a tangent edge
+    one triangle of each side can be flat together: 21 facets of test17, among them two on each of the tori between its
+    recesses' blends (a vertex 13 microns off, the wire folded there: one of the tori refused) and one on each strip r
+    1.5 (7.5 microns). A hint takes whole facets, so the second conversion starts from facets that keep to them.
+    """
+    from scipy.spatial import cKDTree
+
+    own = np.full(len(fv), -1)
+    hs = [(k, h) for k, h in enumerate(HINTS or []) if h.max_dev is not None]
+    if hs:
+        at = np.array([V[idx].mean(axis=0) if len(idx) else np.full(3, 1e300) for idx in fv])
+        gid = np.concatenate([np.full(len(h.points), k) for k, h in hs])
+        d, j = cKDTree(np.vstack([h.points for _, h in hs])).query(at)
+        near = d <= 1e-6 * float(np.linalg.norm(V.max(axis=0) - V.min(axis=0)))
+        own[near] = gid[j[near]]
+    return np.array([len(fs) == 2 and own[fs[0]] != own[fs[1]] for fs in e_faces], dtype=bool)
 
 
 def _hint_axial(verts, norms, areas, G, P, cylinder: bool) -> Optional[Prim]:
@@ -446,6 +469,20 @@ def _hint_halves(topo, G: List[int], min_faces: int, azim: bool = False) -> List
     return spare if azim else []
 
 
+def _no_taper(prim: Prim, P: np.ndarray, tol: float) -> Prim:
+    """
+    prim, or the cylinder it is when its slope moves the radius by less than a tenth of the tolerance over the points P:
+    contours fits a cone with a slope to spare, and four r 1.5 bores of test17 (slopes of 6e-6, float noise) were
+    written as cones beside their twin, a cylinder.
+    """
+    if prim.kind != AXIAL or prim.slope == 0.0:
+        return prim
+    m = (P - prim.center) @ prim.axis
+    if abs(prim.slope) * 0.5 * float(np.ptp(m)) > 0.1 * tol:
+        return prim
+    return Prim(AXIAL, prim.center, prim.axis, float(prim.r0 + prim.slope * 0.5 * (m.min() + m.max())), 0.0)
+
+
 def fit_hint(kind: str, topo, G: List[int], tol: float, min_faces: int, allow_free: bool = True, near: Optional[float] = None,
              surface: Optional[Prim] = None, arcs_cap: float = math.inf,
              parts: Optional[List[List[int]]] = None) -> List[Tuple[Prim, List[int]]]:
@@ -535,10 +572,15 @@ def fit_hint(kind: str, topo, G: List[int], tol: float, min_faces: int, allow_fr
                     c = q
             except Exception:
                 pass
-            if _worst(c, P) <= near:
-                c = checked(c, G)
-                if c is not None:
-                    return [(c, G)]
+            # (or, as contours read it, but for the end of a strip: contours' _wall_but_an_end)
+            if _worst(c, P) > near:
+                off = [i for i in G if _worst(surface, np.asarray(topo.verts[i])) > near]
+                if sum(topo.areas[i] for i in off) <= HINT_END * sum(topo.areas[i] for i in G) and _worst(surface, P) <= 3.0 * near:
+                    c = checked(_no_taper(surface, P, tol), G)
+                    if c is not None:
+                        return [(c, G)]
+            elif checked(c, G) is not None:
+                return [(c, G)]
     out = sheets("freeform") if allow_free else []
     if out:
         return out
@@ -702,6 +744,50 @@ def _hint_bends(topo, G: List[int]) -> List[List[int]]:
 # lost the exact tori and arcs round the one B-spline that has 77% of it.
 HINT_SEED_SHARE = 0.7
 
+ORPHAN_OFF, ORPHAN_TURN = 0.02, 25.0  # what a contours hint left goes to a seed region this far off at most (mm), turned this much (degrees)
+
+
+def _orphans_home(topo, out: List[Region], left: List[List[int]], tol_fit: float, min_faces: int) -> List[Region]:
+    """
+    The few facets a contours hint left of a region, too few for one of their own, joined to the seed region beside
+    them that holds them best: an analytic one as it is, a free-form one fitted again over them.
+
+    ⚠️ LEFT ALONE THEY STAY FLAT. The first conversion had put two triangles of the bore, 11 microns off it, in the strip
+    of each of test17's slots; the strips' hints gave them back and nothing took them: 210 faces for 187, and the whole
+    second conversion went to waste. Never to a hint's own face: contours left them out of it.
+    """
+    owner = {i: k for k, R in enumerate(out) for i in R.faces}
+    cos = math.cos(math.radians(ORPHAN_TURN))
+    for G in left:
+        V = np.vstack([np.asarray(topo.verts[i]) for i in G])
+        best = None
+        for k in sorted({owner[j] for i in G for j in topo.adj[i] if j in owner}):
+            R = out[k]
+            if R.prim is None or any(float(topo.norms[i] @ topo.norms[j]) < cos for i in G for j in topo.adj[i] if owner.get(j) == k):
+                continue
+            union, pr = sorted(set(R.faces) | set(G)), R.prim
+            if pr.kind == FREE:
+                pr = _hint_free(topo, union, tol_fit, min_faces, (1.0, 3.0))
+                if pr is None:
+                    continue
+            off = float(np.abs(pr.dist(V)).max())
+            if off > ORPHAN_OFF or (best is not None and off >= best[0]):
+                continue
+            Q = describe_region(pr, topo, union)
+            if Q.max_res > max(R.max_res, ORPHAN_OFF if pr.kind != FREE else 3.0 * tol_fit) or Q.sag > max(1.5 * R.sag, R.sag + ORPHAN_OFF):
+                continue
+            best = off, k, Q
+        if best is None:
+            continue
+        off, k, Q = best
+        Q.note, Q.repeated, Q.fallback = out[k].note, out[k].repeated, out[k].fallback
+        Q.bare = out[k].bare or out[k]  # (converted without them if it's rejected with them)
+        Q.fobjs = [topo.faces[i] for i in Q.faces]
+        out[k] = Q
+        owner.update({i: k for i in G})
+        Log.debug(f"  {len(G)} facets the hints left, to {Q.prim.label()} beside them ({off:.1e} mm off)")
+    return out
+
 
 def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float, min_faces: int, allow_free: bool = True, eng=None) -> List[Region]:
     """
@@ -858,6 +944,7 @@ def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float
         return regions
     owner_f = {i: F for F in forced for i in F.faces}
     out: List[Region] = []
+    left: List[List[int]] = []
     for R in regions:
         ins = [i for i in R.faces if i in owner_f]
         if not ins:
@@ -872,13 +959,18 @@ def apply_hints(regions: List[Region], topo, tol_fit: float, max_edge_tol: float
         # (what's left of it, every piece of it big enough: a merged round the
         # pick cut through the middle keeps both its ends)
         rest = [i for i in R.faces if i not in owner_f]
-        for part in (_face_groups(set(rest), topo.adj) if len(rest) >= min_faces else []):
-            if len(part) >= min_faces:
+        for part in _face_groups(set(rest), topo.adj):
+            if len(part) < min_faces:
+                if all(owner_f[i].forced.max_dev is not None for i in ins):
+                    left.append(sorted(part))
+            else:
                 part = sorted(part)
                 R2 = describe_region(_simplest_left(R.prim, topo, part, tol_fit), topo, part)
                 R2.note, R2.repeated = R.note, R.repeated
                 R2.fobjs = [topo.faces[i] for i in part]
                 out.append(R2)
+    if left and allow_free:
+        out = _orphans_home(topo, out, left, tol_fit, min_faces)
     # ⚠️ A NEIGHBOUR ON THE HINT'S OWN SURFACE JOINS IT. The seeds' regions were merged on a common surface before
     # the hints took their facets (Segmenter._merge_cosurface), not after: p25's convex round, a torus R 29.2 r 0.8
     # all round, came from contours as 349 degrees, and the other 13 stayed a seed region on the same torus - two

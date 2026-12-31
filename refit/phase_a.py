@@ -406,6 +406,35 @@ def removable_vertices(shape, lin_tol: float, planar_only: bool = False):
     return keep, len(removable)
 
 
+MOVED_VOLUME = 1e-3  # of the volume: what a merge of coplanar faces never moves
+MOVED_OPEN = 0.1  # the same, of an open part (see _blown_up)
+
+
+def _blown_up(new, old, reach: float) -> bool:
+    """
+    Whether `new` is no longer the part `old` was: vertices more than `reach` out of its box, or another volume.
+    ⚠️ NOTHING ELSE SEES IT. On test20 ShapeFix closed a 1 mm2 face on a nearly flat surface of revolution (r 457)
+    through the surface's pole, 900 mm away: same faces, same shells, no free edge, a tolerance under the ceiling -
+    and 400,146,636 mm3 instead of 499,768, that every later phase built on.
+    ⚠️ AN OPEN PART HAS NO VOLUME OF ITS OWN: BRepGProp measures it from the mean of the vertices, and the merge takes
+    vertices away. test14 (11 free edges) went from 128,278 to 127,988 with every face where it was, and all its merge
+    was thrown away: 189,495 triangles to the phases after it instead of 44,142 faces.
+    """
+    def points(s_):
+        vm = TopTools_IndexedMapOfShape()
+        te_MapShapes(s_, TopAbs_VERTEX, vm)
+        return np.array([vpos(vm.FindKey(j)) for j in range(1, _size(vm) + 1)]).reshape(-1, 3)
+
+    A, B = points(old), points(new)
+    if not len(A) or not len(B):
+        return len(A) != len(B)
+    if (B.min(axis=0) < A.min(axis=0) - reach).any() or (B.max(axis=0) > A.max(axis=0) + reach).any():
+        return True
+    v = abs(shape_volume(old))
+    d = abs(abs(shape_volume(new)) - v)
+    return d > max(MOVED_VOLUME * v, 1e-9) and (d > MOVED_OPEN * v or not count_free_edges(old))
+
+
 def _fix_invalid_faces(shape, lt: float):
     """ShapeFix_Face on the faces BRepCheck rejects and nothing else, on a copy. None if it can't be done."""
     try:
@@ -592,7 +621,19 @@ def collapse_lenses(shape, area_tol: float = 1e-9):
     return out, n
 
 
-def phase_a(shape, lin_tol: Optional[float] = None, ang_tol_deg: float = 0.005, validate: bool = False, title: str = "PHASE A — merging coplanar faces", use_barrier: bool = True):
+def facets_over_borders(shape, lin_tol: Optional[float] = None, use_barrier: bool = True) -> int:
+    """the facets the first Phase A makes of the input across the border of a hint of contours (see hint_borders)"""
+    V, fv, nrm, areas, _, _, e_faces = face_arrays(shape)
+    cut = hint_borders(V, fv, e_faces)
+    if not cut.any():
+        return 0
+    lt = lin_tol if lin_tol is not None else max(1e-5, 2e-6 * float(np.linalg.norm(V.max(axis=0) - V.min(axis=0)))) * max(1.0, TOL_FACTOR)
+    lab = planar_clusters(V, fv, nrm, areas, e_faces, lt, barrier=texture_barrier(V, fv, nrm, areas, e_faces) if use_barrier else None)
+    return len({int(lab[e_faces[k][0]]) for k in np.flatnonzero(cut) if lab[e_faces[k][0]] == lab[e_faces[k][1]]})
+
+
+def phase_a(shape, lin_tol: Optional[float] = None, ang_tol_deg: float = 0.005, validate: bool = False, title: str = "PHASE A — merging coplanar faces", use_barrier: bool = True, hinted: bool = False):
+    """hinted: no facet across the border of a hint of contours (hint_borders)"""
     Log.banner(title)
     before = shape_stats(shape)
     Log.info(f"Input    : {before['faces']:,} faces · {before['edges']:,} edges · {before['verts']:,} vertices · {before['solids']} solid")
@@ -615,7 +656,7 @@ def phase_a(shape, lin_tol: Optional[float] = None, ang_tol_deg: float = 0.005, 
         with a facet that has all its own among them (the face that went
         missing) aren't merged either.
         """
-        work = copy_shape(originale) if base_ok else originale
+        work = copy_shape(originale)
         V, fv, nrm, areas, emap, fmap, e_faces = face_arrays(work)
         diag = float(np.linalg.norm(V.max(axis=0) - V.min(axis=0))) if len(V) else 1.0
         # (a fifth of the vertex tolerance: with it where the mesh raises it)
@@ -625,6 +666,8 @@ def phase_a(shape, lin_tol: Optional[float] = None, ang_tol_deg: float = 0.005, 
             bar = np.array([len(fs) == 2 and own[fs[0]] != own[fs[1]] for fs in e_faces], dtype=bool)
         else:
             bar = texture_barrier(V, fv, nrm, areas, e_faces) if use_barrier else None
+            if hinted:
+                bar = hint_borders(V, fv, e_faces) | (False if bar is None else bar)
         lab = planar_clusters(V, fv, nrm, areas, e_faces, lt, barrier=bar)
         cen = np.array([V[idx].mean(axis=0) if len(idx) else np.zeros(3) for idx in fv])
         bloccati = set()
@@ -716,11 +759,12 @@ def phase_a(shape, lin_tol: Optional[float] = None, ang_tol_deg: float = 0.005, 
                 cap = 10.0 * max(max_tolerance(m), lt)
                 same = lambda s_: (count_free_edges(s_) <= count_free_edges(m) and count_sub(s_, TopAbs_SHELL) <= count_sub(m, TopAbs_SHELL)
                                    and count_sub(s_, TopAbs_FACE) <= count_sub(m, TopAbs_FACE))
+                sane = lambda s_: max_tolerance(s_) <= cap and not _blown_up(s_, m, cap)
                 ok_ = same(fixed)
-                if ok_ and max_tolerance(fixed) > cap:
+                if ok_ and not sane(fixed):
                     fixed = _fix_invalid_faces(m, lt)
-                    ok_ = fixed is not None and same(fixed) and max_tolerance(fixed) <= cap
-                    Log.debug(f"ShapeFix was blowing up a tolerance: {'done on the invalid faces alone' if ok_ else 'discarded'}")
+                    ok_ = fixed is not None and same(fixed) and sane(fixed)
+                    Log.debug(f"ShapeFix was blowing up a tolerance or a face: {'done on the invalid faces alone' if ok_ else 'discarded'}")
                 if ok_:
                     m = fixed
                 else:
@@ -808,6 +852,10 @@ def phase_a(shape, lin_tol: Optional[float] = None, ang_tol_deg: float = 0.005, 
         if n_again < n_open and (is_valid(again) or not is_valid(merged)):
             Log.info(f"The merge had opened the shell ({n_open} free edges): done again without the slivers it dropped, now {n_again}")
             merged = again
+    # ⚠️ NOR MAKE IT ANOTHER PART - also when the input was not valid already, which the checks above let through.
+    if _blown_up(merged, originale, 10.0 * max(max_tolerance(originale), float(stato["lt"]))):
+        Log.warn("Phase A: the merge moved the part's volume, kept the starting shape")
+        return originale, before, before
     worst = recompute_tolerances(merged)
     merged = ensure_solid(merged)
     dt = time.perf_counter() - t0

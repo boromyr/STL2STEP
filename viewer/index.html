@@ -274,7 +274,7 @@ table.stats tr.gap td { padding-top: 10px; }
     <div class="seg" id="display">
       <button data-disp="shaded" class="on">Shaded</button>
       <button data-disp="edges" class="on">Edges</button>
-      <button data-disp="mesh">Triangles</button>
+      <button data-disp="mesh" title="The triangles: of a conversion, those of the .stl it was made from">Triangles</button>
       <button id="flatbtn" title="Unlit: every face its own colour, no shading">Flat</button>
       <span class="sep"></span>
       <button id="ctrbtn" title="Mesh: the CAD's edges read from the triangles (refit/contours.py) - the contours orange, the faces between them coloured (K)">Contours</button>
@@ -812,17 +812,44 @@ function recolor(m) {
   m.geo.attributes.color.needsUpdate = true;
 }
 
+// The triangles drawn over a STEP are those of the .stl it was made from; its own
+// display ones where there is none (and on the original CAD, no conversion).
+const wireSource = (m) => (m.kind === "stl" || m === S.models.cad ? null : /\.stl$/i.test(S.paths.input || "") ? S.paths.input : S.mesh);
+const diagOf = (m) => new THREE.Vector3(...m.h.bbox[0]).distanceTo(new THREE.Vector3(...m.h.bbox[1]));
+async function makeWire(m) {
+  const src = wireSource(m);
+  if (m.wireOf === src) return;
+  m.wireOf = src;
+  let from = m;
+  if (src) {
+    try { from = (src === S.paths.input ? S.models.input : await fetchModel(src)) || m; } catch (e) { toast(`${base(src)}: ${e.message}`); }
+    // (converted with a unit: the .stl is on another scale)
+    if (Math.abs(diagOf(from) / diagOf(m) - 1) > 0.05) from = m;
+    if (m.wireOf !== src || !Object.values(S.models).includes(m)) return;   // another file meanwhile
+  }
+  const mat = new THREE.LineBasicMaterial({ color: ACCENT, transparent: true });
+  if (from !== m) {
+    // a mesh's chords run under the round faces: their depth, not their place, a thousandth of the part nearer
+    const pull = { value: 1e-3 * diagOf(m) };
+    mat.onBeforeCompile = (sh) => {
+      sh.uniforms.pull = pull;
+      sh.vertexShader = "uniform float pull;\n" + sh.vertexShader.replace("#include <project_vertex>", `#include <project_vertex>
+        vec4 nearer = projectionMatrix * (mvPosition + vec4(0.0, 0.0, pull, 0.0));
+        gl_Position.z = nearer.z / nearer.w * gl_Position.w;`);
+    };
+  }
+  if (m.wire) { m.group.remove(m.wire); m.wire.geometry.dispose(); m.wire.material.dispose(); }
+  m.wire = new THREE.LineSegments(new THREE.WireframeGeometry(from.geo), mat);
+  m.group.add(m.wire);
+  if (src) applyDisplay(m);
+}
 function applyDisplay(m) {
   if (!m) return;
   m.mesh.visible = S.disp.shaded;
   if (S.disp.edges && !m.edges && m.makeEdges) { m.edges = m.makeEdges(); m.group.add(m.edges); }
   if (m.edges) m.edges.visible = S.disp.edges;
   // triangle edges in the accent colour: grey on the grey shading had no contrast
-  if (S.disp.mesh && !m.wire) {
-    m.wire = new THREE.LineSegments(new THREE.WireframeGeometry(m.geo),
-      new THREE.LineBasicMaterial({ color: ACCENT, transparent: true }));
-    m.group.add(m.wire);
-  }
+  if (S.disp.mesh) makeWire(m);
   if (m.wire) {
     // compare: the triangles only on the mesh side, the STEP stays clean
     m.wire.visible = S.disp.mesh && !(cmpLeft() && m === S.models[S.tab]);
@@ -947,6 +974,7 @@ function setTab(tab) {
   if (SEC.axis) updateSection();
   if (S.fitted !== S.paths.input) { fit(m, "iso"); S.fitted = S.paths.input; }
   $$("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
+  syncPick();
   renderStats();
   updateStatus();
 }
@@ -1945,11 +1973,26 @@ function renderStats() {
 async function loadFiles(select) {
   S.files = await (await fetch("/api/files")).json();
   const sel = $("#file");
-  const cur = select || sel.value;
+  const cur = select || S.input;
   sel.innerHTML = '<option value="">— pick a file —</option>' + S.files.map((f) =>
     `<option value="${escapeHtml(f.path)}">${escapeHtml(f.name)}  ·  ${f.size >= 1048576 ? (f.size / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(f.size / 1024)) + " KB"}</option>`).join("");
   if (cur && ![...sel.options].some((o) => o.value === cur)) sel.insertAdjacentHTML("beforeend", `<option value="${escapeHtml(cur)}">${escapeHtml(base(cur))}</option>`);
   sel.value = cur || "";
+  if (cur === S.input) syncPick();
+}
+// A <select> says nothing when its current entry is picked again. So while the mesh
+// isn't what is shown (its STEP is, after a conversion), the entry selected is a hidden
+// one with the same words: picking the file in the list is a change, and loads it.
+function syncPick() {
+  const sel = $("#file");
+  sel.querySelector("option[hidden]")?.remove();
+  if (!S.input) return;
+  sel.value = S.input;
+  if (S.tab === "input" && S.models.input || !sel.selectedOptions[0]) return;
+  const o = new Option(sel.selectedOptions[0].text, "");
+  o.hidden = true;
+  sel.insertBefore(o, sel.selectedOptions[0]);   // (beside the file's own, for the arrow keys)
+  o.selected = true;
 }
 async function pickInput(path) {
   S.input = path || null;
@@ -1972,12 +2015,14 @@ async function pickInput(path) {
   syncRefine();
   if (!path) return;
   await loadTab("input");
+  if (S.input === path) syncPick();   // (also when it didn't load: it can be picked again)
   const rel = await (await fetch(`/api/related?path=${encodeURIComponent(path)}&args=${encodeURIComponent(buildArgs())}&output=${encodeURIComponent($("#output").value.trim())}`)).json();
   if (S.input !== path) return;
   S.paths.output = rel.output || null;
   S.outCtr = !!rel.contours;
   S.paths.cad = rel.original && rel.original !== path ? rel.original : null;
   S.mesh = rel.mesh || null;
+  if (S.mesh) applyDisplay(S.models[S.tab]);   // (its triangles, known only now)
   refreshTabs();
   renderFixes();
   syncRefine();

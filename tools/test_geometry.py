@@ -11,6 +11,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import refit as R
 
+PA = sys.modules["refit.phase_a"]  # (R.phase_a is the function)
+
 
 def cylinder(r, axis=(0.0, 0.0, 1.0), center=(0.0, 0.0, 0.0)):
     a = np.asarray(axis, float)
@@ -122,6 +124,16 @@ def plane_mesh(noisy_from=None, noise=0.01, n=41, size=40.0):
     return P, np.vstack([np.column_stack([a, b, c]), np.column_stack([a, c, d])])
 
 
+class MeshTurn(unittest.TestCase):
+    def test_one_region_alone_does_not_tell_the_sag_of_a_radius(self):
+        # test22: its r 5 cylinders, two r 4.8 ones, and a torus r 3 of 12 facets that sags half again what they do
+        reg = lambda r, sag: SimpleNamespace(prim=SimpleNamespace(kind=R.AXIAL, center=np.zeros(3), r0=r, slope=0.0), rms=1e-7, sag=sag, faces=list(range(12)), t_lo=0.0, t_hi=1.0)
+        cyl = [reg(5.0, 0.0428)] * 4 + [reg(4.815, 0.0114)] * 2
+        self.assertAlmostEqual(R._measure_mesh_turn(cyl, 1e-3)[0], 0.0428 / 5.0)
+        self.assertAlmostEqual(R._measure_mesh_turn(cyl + [reg(2.995, 0.0387)], 1e-3)[0], 0.0428 / 5.0)
+        self.assertAlmostEqual(R._measure_mesh_turn(cyl + [reg(2.995, 0.0387)] * 2, 1e-3)[0], 0.0387 / 2.995)
+
+
 class FusedFaces(unittest.TestCase):
     def test_all_but_the_largest(self):
         # B-spline 0 is faces 5 and 6, whole; plane 2 is faces 8 and 9
@@ -129,11 +141,249 @@ class FusedFaces(unittest.TestCase):
         sf = np.array([0, 0, 0, 0, 2, 2, -1])
         self.assertEqual(R.contours.fused_faces(lab, sf, [True, True, False], np.ones(7)), [6])
 
+    def test_the_largest_too_short_of_a_row(self):
+        # B-spline 0 is face 5 but for a row of it, that plane 1 took, and face 6
+        lab = np.array([5, 5, 5, 6, 8])
+        sf = np.array([0, 0, 1, 0, 1])
+        self.assertEqual(R.contours.fused_faces(lab, sf, [True, False], np.array([6.0, 3, 1, 1, 9])), [6, 5])
+
     def test_not_where_whole_faces_dont_make_it_up(self):
         # B-spline 1 holds face 7 whole and a part of face 4, most of which is on plane 0
         lab = np.array([7, 4, 4])
         sf = np.array([1, 1, 0])
         self.assertEqual(R.contours.fused_faces(lab, sf, [False, True], np.array([1.0, 5, 9])), [])
+
+    def test_part_of_a_face_with_copies_counts(self):
+        # B-spline 0 is face 5, face 6 and a third of face 7, most of which is on B-spline 1
+        lab = np.array([5] * 8 + [6] * 8 + [7] * 9)
+        sf = np.array([0] * 19 + [1] * 6)
+        area = np.array([2.0] * 8 + [1.0] * 17)
+        fused = lambda told: R.contours.fused_faces(lab, sf, [True, True], area, told)
+        self.assertEqual(fused(lambda l: False), [])
+        self.assertEqual(fused(lambda l: l == 7), [6])
+
+
+class CompleteCopies(unittest.TestCase):
+    def mesh(self, places, bump=0.0):
+        """a free-form patch of 72 triangles at each of these angles round z, labels 0, 1...; the last one bent by bump"""
+        x, y = np.meshgrid(np.linspace(0.0, 3.0, 7), np.linspace(0.0, 2.0, 7), indexing="ij")
+        x, y = x.ravel(), y.ravel()
+        i = (np.arange(6)[:, None] * 7 + np.arange(6)[None, :]).ravel()
+        tri = np.vstack([np.c_[i, i + 7, i + 8], np.c_[i, i + 8, i + 1]])
+        Ps, tv = [], []
+        for k, a in enumerate(np.radians(places)):
+            z = 0.3 * np.sin(1.3 * x) * y + 0.05 * y ** 3 + (bump * x ** 2 if k == len(places) - 1 else 0.0)
+            Ps.append(np.c_[x + 8.0, y, z] @ np.array([[np.cos(a), np.sin(a), 0.0], [-np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]]))
+            tv.append(tri + 49 * k)
+        P, tv = np.vstack(Ps), np.vstack(tv)
+        on = {}
+        for t, q in enumerate(tv.tolist()):
+            for j in range(3):
+                on.setdefault(tuple(sorted((q[j], q[j - 1]))), []).append(t)
+        ks = [(e, f) for e, f in on.items() if len(f) == 2]
+        X = np.cross(P[tv[:, 1]] - P[tv[:, 0]], P[tv[:, 2]] - P[tv[:, 0]])
+        A = np.linalg.norm(X, axis=1)
+        m = SimpleNamespace(topo=SimpleNamespace(vpos=P), tv=tv, cent=P[tv].mean(axis=1), area=0.5 * A, N=X / A[:, None],
+                            ev=np.array([e for e, _ in ks]), ef=np.array([f for _, f in ks]))
+        return m, np.repeat(np.arange(len(places)), 72)
+
+    def test_the_missing_piece_comes_home(self):
+        m, lab = self.mesh([0.0, 40.0, 80.0])
+        cut = lab.copy()
+        cut[[144, 145, 180, 181]] = 9
+        self.assertEqual(R.contours.complete_copies(m, cut).tolist(), lab.tolist())
+
+    def test_not_a_face_of_another_shape(self):
+        m, lab = self.mesh([0.0, 40.0, 80.0], bump=0.1)
+        lab[[144, 145, 180, 181]] = 9
+        self.assertEqual(R.contours.complete_copies(m, lab).tolist(), lab.tolist())
+
+
+def flat_mesh(P, faces):
+    """what contours' rules read of a Mesh, of the triangles faces = {label: [(i, j, k)...]} on the points P: (mesh, labels)"""
+    tv = np.array([t for ts in faces.values() for t in ts])
+    P = np.c_[np.asarray(P, float), np.zeros(len(P))]
+    on = {}
+    for t, tri in enumerate(tv.tolist()):
+        for i in range(3):
+            on.setdefault(tuple(sorted((tri[i], tri[i - 1]))), []).append(t)
+    ks = [(e, ts) for e, ts in on.items() if len(ts) == 2]
+    X = P[tv]
+    m = SimpleNamespace(topo=SimpleNamespace(vpos=P), tv=tv, ev=np.array([e for e, _ in ks]), ef=np.array([ts for _, ts in ks]),
+                        area=0.5 * np.linalg.norm(np.cross(X[:, 1] - X[:, 0], X[:, 2] - X[:, 0]), axis=1), ang=np.zeros(len(ks)))
+    return m, np.array([l for l, ts in faces.items() for _ in ts])
+
+
+class StripEnds(unittest.TestCase):
+    def labels(self, bend):
+        """strip_ends() on a strip r 1.5 of 12 rows, the pair that goes on with it in the wall's face (1), the wall
+        bent from the pair by so many degrees, and a triangle past each end of the pair (2, 3)"""
+        from refit import contours as C
+        t = np.radians(3.0 * np.arange(14))
+        X = np.stack([1.5 * np.cos(t), 1.5 * np.sin(t)], 1)
+        d = math.radians(3.0 * 12.5 + 90.0 + bend)
+        X = np.vstack([X, X[-1] + 2.0 * np.array([math.cos(d), math.sin(d)])])
+        P = np.vstack([np.c_[X, np.zeros(15)], np.c_[X, np.full(15, 3.0)], [[0.5, 1.5, -1.0], [0.5, 1.5, 4.0]]])
+        tv = [x for i in range(14) for x in ((i, i + 1, i + 16), (i, i + 16, i + 15))] + [(13, 12, 30), (27, 28, 31)]
+        lab = np.array([0] * 24 + [1] * 4 + [2, 3])
+        tv, on = np.array(tv), {}
+        for k, x in enumerate(tv.tolist()):
+            for i in range(3):
+                on.setdefault(tuple(sorted((x[i], x[i - 1]))), []).append(k)
+        ev, ef = zip(*((e, f) for e, f in on.items() if len(f) == 2))
+        N = np.cross(P[tv[:, 1]] - P[tv[:, 0]], P[tv[:, 2]] - P[tv[:, 0]])
+        A = np.linalg.norm(N, axis=1)
+        N, ef = N / A[:, None], np.array(ef)
+        m = SimpleNamespace(topo=SimpleNamespace(vpos=P), tv=tv, ev=np.array(ev), ef=ef, N=N, area=0.5 * A,
+                            ang=np.degrees(np.arccos(np.clip(np.einsum("ij,ij->i", N[ef[:, 0]], N[ef[:, 1]]), -1.0, 1.0))))
+        return C.strip_ends(m, lab)[24:28].tolist()
+
+    def test_a_pair_bent_from_the_wall_goes_home(self):
+        self.assertEqual(self.labels(30.0), [0, 0, 1, 1])
+
+    def test_a_pair_as_flat_with_the_wall_stays(self):
+        self.assertEqual(self.labels(6.0), [1, 1, 1, 1])
+
+
+class Cusped(unittest.TestCase):
+    def curve(self, spike):
+        t = np.linspace(0.0, 1.0, 401)
+        y = 0.2 * np.sin(np.pi * t) + spike * np.maximum(0.0, 1.0 - np.abs(t - 0.5) / 0.05)
+        Q = np.stack([4.0 * t, y, 0.0 * t], 1)
+        at = lambda u: np.stack([np.interp(u, t, Q[:, i]) for i in range(3)], -1)
+        return SimpleNamespace(param=lambda P: P[:, 0] / 4.0, point=at, period=None), at(np.linspace(0.0, 1.0, 11)[[0, 1, 2, 3, 4, 6, 7, 8, 9, 10]])
+
+    def test_a_spike_between_the_vertices(self):
+        self.assertTrue(R.cusped(*self.curve(0.3)))
+
+    def test_a_smooth_arc(self):
+        self.assertFalse(R.cusped(*self.curve(0.0)))
+
+
+class LearnedFaces(unittest.TestCase):
+    """the learned borders put right: test17's slots and sockets"""
+
+    def test_a_blend_reaches_its_point(self):
+        # a wedge (0) between a floor (1) and a wall (2), cut short at x = 8 of the corner at x = 10; (3) past it
+        P = [(0, 0), (8, 0), (8, 0.8), (0, 4), (10, 0), (10, 8), (0, 8), (0, -4), (10, -4), (14, 0)]
+        faces = {0: [(0, 1, 2), (0, 2, 3)], 1: [(1, 4, 2), (2, 4, 5), (2, 5, 3), (3, 5, 6)],
+                 2: [(0, 7, 1), (7, 8, 1), (1, 8, 4)], 3: [(4, 8, 9), (4, 9, 5)]}
+        m, lab = flat_mesh(P, faces)
+        want = lab.copy()
+        want[2] = 0
+        self.assertEqual(R.contours.pointed_ends(m, lab).tolist(), want.tolist())
+        # (its side bent at the cut: that is where it ends)
+        P[2] = (8, 2.4)
+        m, lab = flat_mesh(P, faces)
+        self.assertEqual(R.contours.pointed_ends(m, lab).tolist(), lab.tolist())
+
+    def test_a_sliver_goes_where_it_leaves_no_step(self):
+        # a strip (0), the sliver on its end (1), the blends on its sides (2, 3) and the wall past them (4)
+        h = 1.015
+        for top, moved in ((h, True), (1.0, False)):
+            P = [(0, 0), (1, 0), (1, 1), (0, 1), (0, h), (1, h), (-1, 0), (-1, top), (2, 0), (2, top), (0.5, 3)]
+            left, right = (4, 5) if moved else (3, 2)
+            faces = {0: [(0, 1, 2), (0, 2, 3)], 1: [(3, 2, 5), (3, 5, 4)], 2: [(6, 0, 3), (6, 3, 7)], 3: [(1, 8, 2), (8, 9, 2)],
+                     4: [(7, left, 10), (4, 5, 10), (right, 9, 10)]}
+            if moved:
+                faces[2].append((7, 3, 4))
+                faces[3].append((2, 9, 5))
+            else:
+                faces[4] += [(3, 4, 10), (5, 2, 10)]
+            m, lab = flat_mesh(P, faces)
+            pair = [set(x) for x in lab[m.ef].tolist()]
+            m.ang[:] = [12.0 if x == {1, 4} else 6.0 if x == {0, 1} else 0.0 for x in pair]
+            want = np.where(lab == 1, 0, lab) if moved else lab
+            self.assertEqual(R.contours.drop_steps(m, lab).tolist(), want.tolist())
+
+    def test_a_sliver_back_to_the_face_it_was_of(self):
+        P = [(0, 0), (4, 0), (4, 1), (0, 1), (0, 1.2), (0, 3), (4, 3)]
+        m, lab = flat_mesh(P, {0: [(0, 1, 2), (0, 2, 3)], 1: [(3, 2, 4)], 2: [(4, 2, 6), (4, 6, 5)]})
+        one = np.array([0, 0, 0, 2, 2])
+        self.assertEqual(R.contours.give_back(m, one, lab).tolist(), lab.tolist())     # (a tenth of it: a face)
+        m.area[2] = 0.1
+        self.assertEqual(R.contours.give_back(m, one, lab).tolist(), one.tolist())
+        self.assertEqual(R.contours.give_back(m, lab, lab).tolist(), lab.tolist())
+
+    def test_a_wall_but_its_last_row(self):
+        # a strip round a cylinder r 5, its last row narrow, that row's end 0.012 mm off it - or 0.04
+        a = np.radians(np.r_[np.linspace(0, 170, 18), 172])
+        T = np.array([t for i in range(18) for t in ((2 * i, 2 * i + 1, 2 * i + 3), (2 * i, 2 * i + 3, 2 * i + 2))])
+        C = R.contours
+        for off, held in ((0.012, True), (0.04, False)):
+            r = np.r_[np.full(18, 5.0), 5.0 + off]
+            V = np.array([(q * math.cos(t), y, q * math.sin(t)) for q, t in zip(r, a) for y in (0.0, 1.0)])
+            X = V[T]
+            c = np.cross(X[:, 1] - X[:, 0], X[:, 2] - X[:, 0])
+            L = np.linalg.norm(c, axis=1)
+            m = SimpleNamespace(topo=SimpleNamespace(vpos=V), tv=T, N=c / L[:, None], area=0.5 * L)
+            ts = np.arange(len(T))
+            self.assertGreater(min(q for q, _ in C._surfaces(m, ts, scan=True)[:2]), C.FIT_TOL)
+            s = C._wall_but_an_end(m, ts)
+            self.assertEqual(s is not None, held)
+            if held:
+                self.assertAlmostEqual(s[1][1].prim.r0, 5.0, places=3)
+
+    def test_a_mirror_image_is_a_copy(self):
+        x, y = np.meshgrid(np.arange(6.0), np.arange(4.0))
+        P = np.c_[x.ravel(), y.ravel(), (0.1 * x * x + 0.05 * x * y).ravel()]
+        T = np.array([t for i in range(3) for j in range(5) for t in ((6 * i + j, 6 * i + j + 1, 6 * i + j + 7), (6 * i + j, 6 * i + j + 7, 6 * i + j + 6))])
+        V = np.r_[P, P * [-1, 1, 1] + [30, 0, 0]]
+        tv = np.r_[T, T + len(P)]
+        X = V[tv]
+        m = SimpleNamespace(topo=SimpleNamespace(vpos=V), tv=tv, cent=X.mean(axis=1),
+                            area=0.5 * np.linalg.norm(np.cross(X[:, 1] - X[:, 0], X[:, 2] - X[:, 0]), axis=1))
+        u, z = np.arange(len(T)), np.arange(len(T), 2 * len(T))
+        C = R.contours
+        share = lambda q: C._copy_share(m, u, z, C._inertia(m, u), C._inertia(m, z), mirror=q)
+        self.assertLess(share(False), C.COPY_IN)
+        self.assertEqual(share(True), 1.0)
+
+
+class LostVertices(unittest.TestCase):
+    def test_a_facet_short_of_a_vertex_is_found(self):
+        # the sides' vertices at x = 5 gone with a neighbour's rim; a face as large elsewhere, one far smaller here
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
+
+        def face(Q):
+            w = BRepBuilderAPI_MakePolygon()
+            for x, y in Q:
+                w.Add(R.gp_Pnt(float(x), float(y), 0.0))
+            w.Close()
+            return BRepBuilderAPI_MakeFace(w.Wire(), True).Face()
+        V = np.array([(0, 0, 0), (5, 0, 0), (10, 0, 0), (10, 4, 0), (0, 4, 0)], float)
+        faces = [face([(0, 9), (10, 9), (10, 13), (0, 13)]), face([(0, 0), (5, 0), (10, 4)]), face([(0, 0), (10, 0), (10, 4), (0, 4)])]
+        topo = SimpleNamespace(faces=faces, planar=[True] * 3, areas=[R.face_area(f) for f in faces])
+        C = np.array([R.face_vertices(f).mean(axis=0) for f in faces])
+        find = lambda n: R.Engine._less_vertices(SimpleNamespace(topo=topo), V, 40.0, C[:n], 1e-6)
+        self.assertEqual(find(3), 2)
+        self.assertIsNone(find(2))
+
+
+class NeedleOnARim(unittest.TestCase):
+    def test_cut_off_at_its_base(self):
+        # two faces of one plane, a thorn 2 x 0.1 of the upper one in the lower
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon, BRepBuilderAPI_Sewing
+
+        def face(Q):
+            w = BRepBuilderAPI_MakePolygon()
+            for x, y in Q:
+                w.Add(R.gp_Pnt(float(x), float(y), 0.0))
+            w.Close()
+            return BRepBuilderAPI_MakeFace(w.Wire(), True).Face()
+        for wide, cut in ((0.1, 1), (0.6, 0)):
+            rim = [(10, 5), (5 + wide / 2, 5), (5, 3), (5 - wide / 2, 5), (0, 5)]
+            sew = BRepBuilderAPI_Sewing(1e-6)
+            sew.Add(face([(0, 0), (10, 0)] + rim))
+            sew.Add(face(rim[::-1] + [(10, 9), (0, 9)]))
+            sew.Perform()
+            sh = sew.SewedShape()
+            new, n = R.collapse_spikes(sh)
+            self.assertEqual(n, cut)
+            self.assertEqual(R.count_sub(new, R.TopAbs_EDGE), R.count_sub(sh, R.TopAbs_EDGE) - cut)
+            self.assertEqual(R.count_free_edges(new), R.count_free_edges(sh))
+            self.assertTrue(all(not R.check_detail(R.td_Face(f)) for f in R.explore(new, R.TopAbs_FACE)))
+            self.assertAlmostEqual(sum(R.face_area(R.td_Face(f)) for f in R.explore(new, R.TopAbs_FACE)), 90.0, places=6)
 
 
 class SideFile(unittest.TestCase):
@@ -414,6 +664,27 @@ class EllipseWall(unittest.TestCase):
         self.assertIsNone(R._fit_ellipse_wall(P, N, d, X, Z, 2.3e-3, M, 0.046))
 
 
+class NoTaper(unittest.TestCase):
+    def test_slope_of_noise_is_a_cylinder(self):
+        HF = sys.modules["refit.hand_fixes"]
+        z = np.array([0.0, 4.0])
+        P = np.stack([1.5 * np.ones(2), np.zeros(2), z], 1)
+        axis, c = np.array([0.0, 0.0, 1.0]), np.zeros(3)
+        q = HF._no_taper(R.Prim(R.AXIAL, c, axis, 1.5, 6e-6), P, 1.5e-3)
+        self.assertEqual(q.slope, 0.0)
+        self.assertAlmostEqual(q.r0, 1.5 + 2 * 6e-6, 12)   # its radius halfway up
+        self.assertEqual(HF._no_taper(R.Prim(R.AXIAL, c, axis, 1.5, 1e-2), P, 1.5e-3).slope, 1e-2)
+
+
+class EaseCorners(unittest.TestCase):
+    def test_sound_face_untouched(self):
+        # nothing crosses: no vertex is given any room
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+        box = R.explore(BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape(), R.TopAbs_FACE)
+        eng = SimpleNamespace(topo=None, tol_fit=1e-3)
+        self.assertFalse(R.Engine._ease_corners(eng, list(box)[0], None))
+
+
 class HintSheet(unittest.TestCase):
     def test_a_coarse_wall_between_two_rails(self):
         # shovel4's neck: every vertex on one of the two rims, 25 mm apart
@@ -598,6 +869,18 @@ class StlOrder(unittest.TestCase):
         o = self.so.Order(tris)
         k = (lab[o.p] == lab[o.q]) & ~o.unsure
         self.assertLess(o.ang[k & (o.ang > 60)].size, 20)
+
+    def test_a_shallow_cylinder(self):
+        # (test27's: r 42 seen for 8 degrees, 22 vertices on it to the float, was taken for free-form)
+        a = np.radians(np.linspace(-4.0, 4.0, 11))
+        P = np.array([[42.0 * math.sin(x) + 18.0, 42.0 * math.cos(x) - 75.0, z] for z in (0.0, 9.7) for x in a])
+        c, s = math.cos(0.6), math.sin(0.6)
+        P = (P @ np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])).astype(np.float32)
+        T = np.array([t for i in range(10) for t in ((i, i + 1, i + 11), (i + 1, i + 12, i + 11))])
+        row = self.so.surfaces(P[T], np.zeros(len(T), int))[0]
+        self.assertEqual(int(row[0]), 1)
+        self.assertLess(abs(row[7] - 42.0), 0.05)
+        self.assertLess(abs(row[8]), 1e-3)
 
     def test_another_order_refused(self):
         mixed = self.tris[np.random.default_rng(0).permutation(len(self.tris))]
@@ -814,7 +1097,7 @@ class EdgeModel(unittest.TestCase):
         self.assertEqual(self.so.faces_and_way(self.so.read(p))[1], 1)
         c = self.ct.Contours.from_file(p)
         self.assertTrue(c.by_order)
-        self.assertEqual(len(set(c.labels.tolist())), 142)
+        self.assertEqual(len(set(c.labels.tolist())), 140)
 
     def test_the_truth_runs_in_the_files_order(self):
         # (three faces, ten triangles each; near the borders the distances take one for the face before or after)
@@ -950,6 +1233,22 @@ class KnownPrim(unittest.TestCase):
 
 
 class FitSheet(unittest.TestCase):
+    def test_a_ribbon_round_three_sides(self):
+        # (test27's strip: 1 mm wide, a hundred long; no flat layout has poles to spare for its bends)
+        n = 160
+        s = np.linspace(-1.0, 1.0, n)
+        x, y = 30.0 * np.tanh(3.0 * s), 25.0 * np.abs(s) ** 6
+        w = 0.7 * np.linspace(0.0, 1.0, 4)
+        P = np.array([[x[i], y[i] + 0.3 * h * math.sin(4.0 * s[i]), 3.0 * s[i] ** 2 + h] for h in w for i in range(n)])
+        T = np.array([q for k in range(3) for i in range(n - 1) for q in ((k * n + i, k * n + i + 1, k * n + n + i), (k * n + i + 1, k * n + n + i + 1, k * n + n + i))])
+        uv = R._ribbon_uv(P, T, R._tri_loops(T)[0])
+        A = uv[T]
+        side = (A[:, 1, 0] - A[:, 0, 0]) * (A[:, 2, 1] - A[:, 0, 1]) - (A[:, 1, 1] - A[:, 0, 1]) * (A[:, 2, 0] - A[:, 0, 0])
+        self.assertTrue((side > 0).all() or (side < 0).all())  # (nothing folded over)
+        self.assertGreater(np.ptp(uv[:, 0]), 40.0 * np.ptp(uv[:, 1]))
+        T = np.array([q for k in range(3) for i in range(3) for q in ((4 * k + i, 4 * k + i + 1, 4 * k + i + 4), (4 * k + i + 1, 4 * k + i + 5, 4 * k + i + 4))])
+        self.assertIsNone(R._ribbon_uv(np.array([[i, k, 0.0] for k in range(4) for i in range(4)]), T, R._tri_loops(T)[0]))  # (a square)
+
     def fit(self, P, T, **k):
         c, n = P[T].mean(axis=1), np.cross(P[T[:, 1]] - P[T[:, 0]], P[T[:, 2]] - P[T[:, 0]])
         pr = R.fit_sheet(P, T, 1e-3, c, 0.05, **k)
@@ -1010,6 +1309,37 @@ class FitSheet(unittest.TestCase):
         self.assertLess(float(np.abs(np.linalg.norm(X, axis=1) - 5.0).max()), 1e-9)
 
 
+class ConeSeam(unittest.TestCase):
+    def test_a_vertex_put_over_the_other_rims(self):
+        # a cone's side in 24 strips, its rims 0.01 radians out of line: no straight seam from vertex to vertex
+        n, off = 24, 0.01
+        u = 2.0 * math.pi * np.arange(n) / n
+        P = np.vstack([np.c_[3.0 * np.cos(u), 3.0 * np.sin(u), np.zeros(n)], np.c_[4.0 * np.cos(u + off), 4.0 * np.sin(u + off), np.full(n, 5.0)], [[0, 0, 0], [0, 0, 5.0]]])
+        T = [q for i in range(n) for q in ((i, (i + 1) % n, n + i), ((i + 1) % n, n + (i + 1) % n, n + i), ((i + 1) % n, i, 2 * n), (n + i, n + (i + 1) % n, 2 * n + 1))]
+        rec = np.zeros(len(T), np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]))
+        rec["v"] = P[np.array(T)]
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.stl")
+            with open(p, "wb") as f:
+                f.write(b"cone".ljust(80) + np.uint32(len(T)).tobytes() + rec.tobytes())
+            shape = R.read_input(p)[0]
+        eng = R.Engine(shape, 1e-3, 10.0, 0.05)
+        side = [i for i in range(eng.topo.nF) if abs(eng.topo.norms[i][2]) < 0.9]
+        cone = R.Prim(R.AXIAL, np.zeros(3), np.array([0.0, 0.0, 1.0]), 3.0, 0.2)
+        reg = R.Region(cone, side)
+        reg.fobjs = [eng.topo.faces[i] for i in side]
+        faces, edges = eng.topo.nF, len(eng.topo.edges)
+        self.assertTrue(eng._line_up_rims(reg))
+        self.assertEqual((eng.topo.nF, len(eng.topo.edges)), (faces, edges + 1))
+        self.assertTrue(all(eng.topo.face_index(f) >= 0 for f in reg.fobjs))
+        self.assertEqual((R.check_detail(eng.shape), R.count_free_edges(eng.shape)), ([], 0))
+        X = eng.topo.vpos
+        a, low = np.arctan2(X[:, 1], X[:, 0]), X[:, 2] < 2.5
+        rim = np.hypot(X[:, 0], X[:, 1]) > 1.0
+        gap = np.abs(np.angle(np.exp(1j * (a[low & rim][:, None] - a[~low & rim][None, :]))))
+        self.assertLess(float(gap.min()), 1e-7)
+
+
 class SeamPath(unittest.TestCase):
     def test_not_through_a_rim(self):
         # 0 and 1 on one rim, 2 on the other: from 0 the way is by 1
@@ -1024,6 +1354,138 @@ class SeamPath(unittest.TestCase):
 
 
 class StepWriting(unittest.TestCase):
+    def test_the_file_declares_a_precision_of_the_part_s_size(self):
+        import re
+        import tempfile
+
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+
+        with tempfile.TemporaryDirectory() as d:
+            for size, want in ((100.0, 1e-2), (10.0, 1e-3 * 3 ** 0.5)):
+                path = os.path.join(d, "box.step")
+                R.write_step(BRepPrimAPI_MakeBox(size, size, size).Shape(), path)
+                with open(path) as f:
+                    got = re.search(r"UNCERTAINTY_MEASURE_WITH_UNIT\(LENGTH_MEASURE\(([^)]*)\)", f.read())
+                self.assertAlmostEqual(float(got[1]), want, delta=0.2 * want)
+
+    def test_pcurves_crossing_before_a_cusp_are_uncrossed(self):
+        from OCP.BRep import BRep_Builder
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
+        from OCP.Geom import Geom_Plane
+        from OCP.gp import gp_Dir, gp_Pnt
+
+        io = sys.modules["refit.io"]
+        w = BRepBuilderAPI_MakePolygon(gp_Pnt(0, 0, 0), gp_Pnt(10, 0.5, 0), gp_Pnt(10, -0.5, 0), True).Wire()
+        f = R.td_Face(BRepBuilderAPI_MakeFace(Geom_Plane(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), w, True).Face())
+        self.assertEqual(io._next_crossings(f), [])
+        # (the two long edges' pcurves swapped over the first millimetre from the tip, 0.05 off at most)
+        from OCP.BRepAdaptor import BRepAdaptor_Curve2d
+
+        for e in [R.td_Edge(e) for e in R.explore(f, R.TopAbs_EDGE)]:
+            if R.edge_length(e) < 2.0:
+                continue
+            c = BRepAdaptor_Curve2d(e, f)
+            t = np.linspace(c.FirstParameter(), c.LastParameter(), 200)
+            U = np.array([(q.X(), q.Y()) for q in (c.Value(x) for x in t)])
+            near = np.abs(U[:, 0]) < 1.0
+            U[near, 1] *= -1.0
+            P, K, M = R.TColgp_Array1OfPnt2d(1, 200), R.TColStd_Array1OfReal(1, 200), R.TColStd_Array1OfInteger(1, 200)
+            for k in range(200):
+                P.SetValue(k + 1, R.gp_Pnt2d(*map(float, U[k])))
+                K.SetValue(k + 1, float(t[k]))
+                M.SetValue(k + 1, 2 if k in (0, 199) else 1)
+            BRep_Builder().UpdateEdge(e, R.Geom2d_BSplineCurve(P, K, M, 1), f, 0.11)
+        hits = io._next_crossings(f)
+        self.assertEqual(len(hits), 1)
+        for e, g, a, b in hits:
+            self.assertTrue(io._straighten_pcurve(f, e, min(1.0, 1.3 * a), True, 0.22))
+            self.assertTrue(io._straighten_pcurve(f, g, min(1.0, 1.3 * b), False, 0.22))
+        self.assertEqual(io._next_crossings(f), [])
+        self.assertTrue(R.is_valid(f))
+
+    @staticmethod
+    def _spiked(back=0.01, tol=0.05, short_first=False, swapped=False):
+        """a 10 x 10 square whose top side runs `back` past a vertex and comes back to it (swapped: the edge coming back
+        drawn forward, its ends the wrong way round, as the STEP reader leaves it)"""
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
+        from OCP.gp import gp_Pln, gp_Pnt
+
+        x = (5.0, 5.0 + back) if short_first else (5.0 - back, 5.0)
+        w = BRepBuilderAPI_MakePolygon()
+        for q in ((0, 0), (10, 0), (10, 10), (x[0], 10), (x[1], 10), (0, 10)):
+            w.Add(gp_Pnt(*map(float, q), 0.0))
+        w.Close()
+        f = R.td_Face(BRepBuilderAPI_MakeFace(gp_Pln(), w.Wire(), True).Face())
+        for v in R.explore(f, R.TopAbs_VERTEX):
+            if 4.0 < R.vpos(R.td_Vertex(v))[0] < 6.0:
+                R.BRep_Builder().UpdateVertex(R.td_Vertex(v), tol)
+        if swapped:
+            from OCP.Geom import Geom_Line
+            from OCP.gp import gp_Dir
+
+            e = min((R.td_Edge(e) for e in R.explore(f, R.TopAbs_EDGE)), key=R.edge_length)
+            c, a, b = R.edge_curve(e)
+            P, Q = c.Value(b), c.Value(a)
+            R.BRep_Builder().UpdateEdge(e, Geom_Line(P, gp_Dir(Q.X() - P.X(), 0.0, 0.0)), tol)
+            R.BRep_Builder().Range(e, 0.0, back)
+        return f
+
+    def test_a_side_turning_back_on_itself_is_unfolded(self):
+        io = sys.modules["refit.io"]
+        for short_first, swapped in ((False, False), (True, False), (False, True), (True, True)):
+            f = self._spiked(short_first=short_first, swapped=swapped)
+            self.assertFalse(R.is_valid(f))
+            self.assertEqual(io._unfold_spikes(f, [f]), 1)
+            self.assertTrue(R.is_valid(f), R.check_detail(f))
+            self.assertAlmostEqual(R.face_area(f), 100.0, places=6)
+            self.assertEqual(R.count_sub(f, R.TopAbs_EDGE), 6)
+            self.assertAlmostEqual(sum(R.edge_length(R.td_Edge(e)) for e in R.explore(f, R.TopAbs_EDGE)), 40.0, places=6)
+
+    def test_a_turn_longer_than_the_tolerance_stays(self):
+        io = sys.modules["refit.io"]
+        f = self._spiked(back=0.2)
+        self.assertEqual(io._unfold_spikes(f, [f]), 0)
+
+    def test_an_open_part_s_invalid_face_is_told(self):
+        # four sides and a bottom: an open shell, not valid as a part, its faces all right
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+        from OCP.TopoDS import TopoDS_Solid
+
+        io = sys.modules["refit.io"]
+        sh = R.explore(BRepPrimAPI_MakeBox(10.0, 10.0, 10.0).Shape(), R.TopAbs_FACE)[:5]
+
+        def solid(faces):
+            b, s, S = R.BRep_Builder(), R.TopoDS_Shell(), TopoDS_Solid()
+            b.MakeShell(s)
+            for f in faces:
+                b.Add(s, f)
+            b.MakeSolid(S)
+            b.Add(S, s)
+            return S
+
+        good, bad = solid(sh), solid(sh[:4] + [self._spiked()])
+        self.assertTrue(io._faces_valid(good))
+        self.assertFalse(io._faces_valid(bad))
+        self.assertEqual(io._read_back_check(good, bad, set(), 1e-3)[0][0], 1)
+        self.assertEqual(io._read_back_check(good, good, set(), 1e-3)[0], (0, 0, 0))
+
+    def test_a_face_the_wrong_way_round_is_told(self):
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+
+        cli = sys.modules["refit.cli"]
+        box = BRepPrimAPI_MakeBox(10.0, 10.0, 10.0).Shape()
+        self.assertEqual(cli._broken_faces(box), [])
+        F = R.explore(box, R.TopAbs_FACE)
+        b, s = R.BRep_Builder(), R.TopoDS_Shell()
+        b.MakeShell(s)
+        for f in [F[0].Reversed()] + F[1:]:
+            b.Add(s, f)
+        S = R.ensure_solid(s)
+        self.assertFalse(R.is_valid(S))
+        got = cli._broken_faces(S)
+        self.assertTrue(any(g.IsSame(F[0]) for g in got))
+        self.assertEqual(len(got), 5)
+
     def test_a_part_with_a_cavity_without_its_pcurves(self):
         # a torus hollow inside: the writer finds no outer shell, and writes nothing
         from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
@@ -1256,6 +1718,139 @@ class EmptySurfaceCurves(unittest.TestCase):
             self.assertEqual(R._drop_empty_surface_curves(p), 1)
             with open(p, "rb") as f:
                 self.assertEqual(f.read(), head + b"#900002 = EDGE_CURVE('',#3,#4,#5,.T.);\n")
+
+
+class Reseam(unittest.TestCase):
+    """the seam of a closed face moved off its place (_reseam_face): the rims cut in the faces next door too"""
+    def part(self):
+        # a cone on a cylinder (a rim between two closed faces), a hole through its side
+        from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone, BRepPrimAPI_MakeCylinder
+        from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+        both = BRepAlgoAPI_Fuse(BRepPrimAPI_MakeCylinder(5.0, 4.0).Shape(), BRepPrimAPI_MakeCone(gp_Ax2(gp_Pnt(0, 0, 4), gp_Dir(0, 0, 1)), 5.0, 3.0, 6.0).Shape()).Shape()
+        return BRepAlgoAPI_Cut(both, BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 7), gp_Dir(0, 1, 0)), 0.8, 20.0).Shape()).Shape()
+
+    def closed(self, shape):
+        faces = [R.td_Face(f) for f in R.explore(shape, R.TopAbs_FACE)]
+        return [i for i, f in enumerate(faces) if any(R._st(R.BRep_Tool, "IsClosed")(R.td_Edge(e), f) for e in R.explore(f, R.TopAbs_EDGE))]
+
+    def test_moved_and_nothing_else(self):
+        shape = self.part()
+        faces = [R.td_Face(f) for f in R.explore(shape, R.TopAbs_FACE)]
+        todo = self.closed(shape)
+        self.assertGreaterEqual(len(todo), 2)
+        for i in todo:
+            new = R._reseam_face(shape, faces[i])
+            self.assertTrue(R.is_valid(new) and R.is_valid(shape))
+            self.assertEqual((R.count_free_edges(new), R.count_sub(new, R.TopAbs_FACE)), (0, len(faces)))
+            self.assertAlmostEqual(R.shape_volume(new), R.shape_volume(shape), places=4)
+            G = R.td_Face(R.explore(new, R.TopAbs_FACE)[i])
+            self.assertTrue(i in self.closed(new) and R._face_meshes(R.copy_shape(G), 0.01, 0.1))
+            self.assertGreater(R.count_sub(G, R.TopAbs_VERTEX), R.count_sub(faces[i], R.TopAbs_VERTEX))
+
+
+class OneSheet(unittest.TestCase):
+    """triangles an exporter wrote over others (_one_sheet)"""
+    def strip(self, n=150):
+        i = np.arange(n)[:, None]
+        return np.vstack([np.c_[2 * i, 2 * i + 2, 2 * i + 1], np.c_[2 * i + 1, 2 * i + 2, 2 * i + 3]])
+
+    def test_written_twice(self):
+        T = self.strip()
+        D = np.vstack([T, T[70][[1, 2, 0]]])
+        self.assertIsNone(R._tri_loops(D))
+        out = R._one_sheet(D)
+        self.assertEqual((len(out), len(R._tri_loops(out))), (len(T), 1))
+
+    def test_a_flap(self):
+        # (a band three cells wide, a triangle more on a side of its border)
+        i, j = (x.ravel() for x in np.meshgrid(np.arange(60), np.arange(3), indexing="ij"))
+        q = 4 * i + j
+        T = np.vstack([np.c_[q, q + 4, q + 1], np.c_[q + 1, q + 4, q + 5]])
+        a, b = T[90, :2].tolist()  # (j = 0: on the border)
+        D = np.vstack([T, [[a, b, int(T.max()) + 1]]])
+        self.assertIsNone(R._tri_loops(D))
+        out = R._one_sheet(D)
+        self.assertEqual(len(R._tri_loops(out)), 1)
+        self.assertGreaterEqual(len(out), len(T) - 4)
+
+    def test_never_in_two(self):
+        T = self.strip()  # (one triangle wide: without the spot it's two strips)
+        a, b, _ = T[70].tolist()
+        D = np.vstack([T, [[a, b, int(T.max()) + 1]]])
+        self.assertEqual(len(R._one_sheet(D)), len(D))
+
+    def test_too_many_stay(self):
+        T = self.strip()
+        D = np.vstack([T, np.c_[T[:20, :2], np.arange(20) + int(T.max()) + 1]])
+        self.assertEqual(len(R._one_sheet(D)), len(D))
+
+
+class PhaseAMoves(unittest.TestCase):
+    """phase A hands the part back as it was when the merge makes it another one (test20: 800 times the volume)"""
+
+    @staticmethod
+    def box(*size):
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+
+        return BRepPrimAPI_MakeBox(*size).Shape()
+
+    def test_blown_up(self):
+        a = self.box(10.0, 10.0, 10.0)
+        self.assertFalse(PA._blown_up(self.box(10.0, 10.0, 10.0), a, 1e-3))
+        self.assertTrue(PA._blown_up(self.box(10.0, 10.0, 900.0), a, 1e-3))  # (out of its box)
+        self.assertTrue(PA._blown_up(self.box(10.0, 10.0, 9.0), a, 1e-3))  # (inside it, the volume gone)
+
+    def test_an_open_part_s_volume_moves_with_its_vertices(self):
+        # a box without its lid, one wall with 40 vertices more along its foot: the same part, another mean of the vertices
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
+        from OCP.gp import gp_Pnt
+
+        def tray(n):
+            w = BRepBuilderAPI_MakePolygon()
+            for x in np.linspace(0.0, 10.0, n + 2):
+                w.Add(gp_Pnt(float(x), 0.0, 0.0))
+            w.Add(gp_Pnt(10.0, 0.0, 10.0))
+            w.Add(gp_Pnt(0.0, 0.0, 10.0))
+            w.Close()
+            b, s = R.BRep_Builder(), R.TopoDS_Shell()
+            b.MakeShell(s)
+            for f in R.explore(self.box(10.0, 10.0, 10.0), R.TopAbs_FACE):
+                c = R.face_vertices(R.td_Face(f)).mean(axis=0)
+                if c[2] < 9.0 and c[1] > 1.0:
+                    b.Add(s, f)
+            b.Add(s, BRepBuilderAPI_MakeFace(w.Wire(), True).Face())
+            return s
+
+        many, few = tray(40), tray(0)
+        v = abs(R.shape_volume(many))
+        self.assertGreater(abs(abs(R.shape_volume(few)) - v), PA.MOVED_VOLUME * v)
+        self.assertLess(abs(abs(R.shape_volume(few)) - v), 0.5 * v)
+        old, PA.MOVED_OPEN = PA.MOVED_OPEN, 0.5
+        try:
+            self.assertFalse(PA._blown_up(few, many, 1e-3))
+        finally:
+            PA.MOVED_OPEN = old
+
+    def fixed_as(self, other, part):
+        class Fix:
+            def __init__(self, shape): pass
+            def SetPrecision(self, x): pass
+            def SetMaxTolerance(self, x): pass
+            def Perform(self): pass
+            def Shape(self): return other
+
+        old = PA.ShapeFix_Shape
+        PA.ShapeFix_Shape = Fix
+        try:
+            return R.phase_a(part)[0]
+        finally:
+            PA.ShapeFix_Shape = old
+
+    def test_shapefix_that_moves_the_part_is_discarded(self):
+        out = self.fixed_as(self.box(10.0, 10.0, 900.0), self.box(10.0, 10.0, 10.0))
+        self.assertAlmostEqual(R.shape_volume(out), 1000.0, places=4)
+        self.assertTrue(R.is_valid(out))
 
 
 if __name__ == "__main__":

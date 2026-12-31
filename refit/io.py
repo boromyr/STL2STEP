@@ -1305,6 +1305,25 @@ def _drop_empty_surface_curves(path: str) -> int:
     return len(empty)
 
 
+def _file_precision(shape) -> float:
+    """
+    The precision a STEP file of shape declares (mm): 1e-4 of its size, 0.01 at most.
+    ⚠️ NOT THE MEAN TOLERANCE (write.precision.mode 0, OpenCascade's default). The reader closes with a degenerated edge
+    every gap between two pcurves wider than what the file declares, and the mesher gives up on that face. The mean over
+    a part of small exact faces is 0.001 while its fillets' edges are 0.005 off: test12 written so read back with 171
+    mm2 of holes, 0.6 at 0.01; test19 8.5 and 0.08. And a face tried alone declared its own mean: whole there, broken in
+    the file.
+    """
+    V = Topo(shape).vpos if count_sub(shape, TopAbs_VERTEX) else np.zeros((0, 3))
+    size = float(np.linalg.norm(V.max(axis=0) - V.min(axis=0))) if len(V) else 0.0
+    return min(1e-2, 1e-4 * size) if size > 0.0 else 1e-3
+
+
+def _set_file_precision(prec: float) -> None:
+    _iface_set("write.precision.mode", "2")
+    _st(_m("Interface").Interface_Static, "SetRVal")("write.precision.val", float(prec))
+
+
 def write_step(shape, path: str, schema: str = "AP214IS", src: Optional[str] = None, pcurves: bool = False) -> None:
     """
     ⚠️ NO PCURVES BY DEFAULT, LIKE THE CAD. A segment of the mesh left on a
@@ -1321,7 +1340,7 @@ def write_step(shape, path: str, schema: str = "AP214IS", src: Optional[str] = N
     w = STEPControl_Writer()
     _iface_set("write.step.schema", schema)
     _iface_set("write.step.unit", "MM")
-    _iface_set("write.precision.mode", "0")
+    _set_file_precision(_file_precision(shape) / UNIT)
     _iface_set("write.surfacecurve.mode", "1" if pcurves else "0")
     w.Transfer(_scaled(shape, 1.0 / UNIT), STEPControl_AsIs)
     _name_step_model(w, path, src)
@@ -1420,7 +1439,7 @@ def _fragile_faces(shape, defl: float) -> Set[int]:
     out: Set[int] = set()
     if not cand:
         return out
-    with _QuietStep() as q:
+    with _QuietStep(_file_precision(shape)) as q:
         for i in cand:
             f = faces[i]
             if not _face_meshes(f, defl):
@@ -1435,7 +1454,11 @@ def _fragile_faces(shape, defl: float) -> Set[int]:
 
 class _QuietStep:
     """A face written alone to a scratch STEP file and read back, OpenCascade's
-    printers silenced meanwhile (with: ... as q: q.round_trip(face, pcurves))."""
+    printers silenced meanwhile (with: ... as q: q.round_trip(face, pcurves)).
+    prec: the precision the part's own file declares (_file_precision)."""
+
+    def __init__(self, prec: float):
+        self.prec = prec
 
     def __enter__(self):
         import tempfile
@@ -1454,7 +1477,7 @@ class _QuietStep:
         w = STEPControl_Writer()
         _iface_set("write.step.schema", "AP214IS")
         _iface_set("write.step.unit", "MM")
-        _iface_set("write.precision.mode", "0")
+        _set_file_precision(self.prec)
         _iface_set("write.surfacecurve.mode", "1" if pcurves else "0")
         w.Transfer(f, STEPControl_AsIs)
         if w.Write(self.tmp) != IFSelect_RetDone:
@@ -1527,6 +1550,12 @@ def _without_pcurves(shape, keep: Set[int]):
     return cp
 
 
+def _faces_valid(shape) -> bool:
+    """each face of shape valid. ⚠️ NOT is_valid(shape): a mesh with a hole in it gives an open shell, never valid, and
+    an invalid face in test14's file was neither told from that nor mended"""
+    return is_valid(shape) or not any(check_detail(td_Face(f)) for f in explore(shape, TopAbs_FACE))
+
+
 def _read_back_check(shape, ri, base_bad: Set[int], defl: float, mended: bool = False):
     """
     (score, what's wrong, faces to blame) of a written file read back as ri,
@@ -1542,8 +1571,8 @@ def _read_back_check(shape, ri, base_bad: Set[int], defl: float, mended: bool = 
     if n_ri != n_sh and not (mended and n_ri > n_sh):
         return (1, 1 << 20, 1 << 20), "a different face count", set()
     faces = explore(ri, TopAbs_FACE)
-    if not is_valid(ri) and (mended or is_valid(shape)):
-        bad = {i for i, f in enumerate(faces) if not is_valid(f)}
+    bad = set() if is_valid(ri) else {i for i, f in enumerate(faces) if not is_valid(f)}
+    if not is_valid(ri) and (mended or is_valid(shape) or bad and _faces_valid(shape)):
         return (1, len(bad), 0), f"an invalid part ({len(bad)} face{'s' if len(bad) != 1 else ''})", bad
     nfree0, nfree = count_free_edges(shape), count_free_edges(ri)
     if nfree > nfree0:
@@ -1840,6 +1869,67 @@ def fix_crossing_vertices(shape, faces, reach: float = 5e-3) -> int:
             bb.UpdateVertex(V, float(u), e, tol)
         moved += 1
     return moved
+
+
+def _unfold_spikes(shape, faces) -> int:
+    """
+    ⚠️ A BORDER THAT GOES TWICE OVER ITSELF WHERE THE READER CUT THE FACE NEXT DOOR. Where a face narrows to less than its
+    edges' tolerances (0.065 mm against 0.07, a fillet of test14) the STEP reader takes its two sides for touching and
+    cuts it there: the straight edge on the other side - a plane's - is split at a vertex past its own end, and the last
+    0.006 mm of the piece before belong to the short piece after it as well, its ends the wrong way round. The plane, 1492 mm2 and right, came back
+    SelfIntersectingWire, and the whole conversion (927 CAD faces whole) was thrown away for one with 602.
+    On the planar `faces` a straight edge lying on the one next to it, no longer than the tolerance of their vertex, is
+    turned the right way round: the other ends short of it, and it goes on from there. Nothing leaves the
+    line, no face or edge is lost. Works on shape in place; returns how many were turned.
+    """
+    ef = edge_face_map(shape)
+    bb, fx, n = BRep_Builder(), _ShapeFix.ShapeFix_Edge(), 0
+
+    def ends(e):
+        c, c0, c1 = edge_curve(e)
+        return [np.array([q.X(), q.Y(), q.Z()]) for q in (c.Value(c0), c.Value(c1))]
+
+    for f in faces:
+        if BRepAdaptor_Surface(f, False).GetType() != GeomAbs_Plane:
+            continue
+        at = TopTools_IndexedDataMapOfShapeListOfShape()
+        te_MapAncestors(f, TopAbs_VERTEX, TopAbs_EDGE, at)
+        for i in range(1, _size(at) + 1):
+            V = td_Vertex(at.FindKey(i))
+            es = [td_Edge(e) for e in _iter_list(at.FindFromIndex(i))]
+            if len(es) != 2 or es[0].IsSame(es[1]) or any(bt_Degenerated(e) or BRepAdaptor_Curve(e).GetType() != GeomAbs_Line for e in es):
+                continue
+            # (B: the short one, back over A)
+            B, A = sorted(es, key=edge_length)
+            a_first, b_first = te_FirstVertex(A).IsSame(V), te_FirstVertex(B).IsSame(V)
+            pa, pb = ends(A), ends(B)
+            tip, far = (pa[0], pa[1]) if a_first else (pa[1], pa[0])
+            # (where B goes on from: its end off the tip, whatever the vertex the reader gave it)
+            W = max(pb, key=lambda p: float(np.linalg.norm(p - tip)))
+            La, Lb = float(np.linalg.norm(tip - far)), float(np.linalg.norm(tip - W))
+            tol = float(bt_Tolerance(V))
+            if not 1e-7 < Lb < min(tol, La):
+                continue
+            d = (tip - far) / La
+            s = float((W - far) @ d)
+            if not 0.0 < s < La or min(float(np.linalg.norm(p - tip)) for p in pb) > 1e-2 * Lb or float(np.linalg.norm(far + s * d - W)) > 1e-2 * Lb:
+                continue
+            Q = far + (s - min(0.5 * s, Lb)) * d
+            _, c0, c1 = edge_curve(A)
+            u = float(np.linalg.norm(Q - pa[0])) / La * (c1 - c0) + c0
+            bb.Range(A, *((u, c1) if a_first else (c0, u)))
+            P0, P1 = (Q, W) if b_first else (W, Q)
+            L = float(np.linalg.norm(P1 - P0))
+            bb.UpdateEdge(B, Geom_Line(gp_Pnt(*map(float, P0)), gp_Dir(*map(float, (P1 - P0) / L))), float(bt_Tolerance(B)))
+            bb.Range(B, 0.0, L)
+            for g in _iter_list(ef.FindFromKey(B)):
+                g = td_Face(g)
+                if fx.FixRemovePCurve(B, g):
+                    fx.FixAddPCurve(B, g, False)
+            fx.FixSameParameter(B)
+            bb.UpdateVertex(V, max(tol, 1.01 * float(np.linalg.norm(Q - vpos(V)))))
+            n += 1
+    return n
 
 
 def _ring_island(es, nb, ef, gone, max_faces: int = 3):
@@ -2185,18 +2275,24 @@ def _came_back(shape, broken: Sequence[np.ndarray], width: float) -> list:
     return got
 
 
-def _flat_slivers(shape, broken: Sequence[np.ndarray], width: float):
+SLIVER_AGAIN = 20.0  # widths of a sliver: a broken face up to there goes back to triangles, once nothing else mends it
+
+
+def _flat_slivers(shape, broken: Sequence[np.ndarray], width: float, again: Sequence[np.ndarray] = ()):
     """
     ⚠️ THINNER THAN THE TOLERANCE, A FACE IS NOTHING BUT TROUBLE. Where test19's triangles fold on themselves the
     segmentation laid a free-form sheet on 44 of them, 0.5 mm long and 3e-4 wide, its two rims crossing: valid in memory
     under its vertices' tolerances, never again once written, whatever was done to the arcs around it - and for its
     0.0004 mm2 the whole part was converted again the other way. The CAD has no face thinner than the tolerance: the
     broken ones go back to flat triangles, each valid by itself. Returns (part, how many).
+    again: of the broken ones those no other arcs mended: up to SLIVER_AGAIN times as wide. (A face of 0.005 mm2 in
+    test19, 0.009 wide, lost the whole conversion: 717 CAD faces whole instead of 1,316.)
     """
     # (a triangle stays: there is nothing simpler to make of it)
     slivers = []
-    for f in _came_back(shape, broken, width):
-        if f is not None and len(face_vertices(f)) > 3 and _thinner(f, width) and not any(f.IsSame(g) for g in slivers):
+    last = {id(V) for V in again}
+    for V, f in zip(broken, _came_back(shape, broken, width)):
+        if f is not None and len(face_vertices(f)) > 3 and _thinner(f, width * (SLIVER_AGAIN if id(V) in last else 1.0)) and not any(f.IsSame(g) for g in slivers):
             slivers.append(f)
     new, n = _flat_again(shape, slivers, 2.0 * width) if slivers else (shape, 0)
     if not n:
@@ -2224,7 +2320,9 @@ def _mend_for_step(ri, bad, max_dev: float, v_ref: float, part=None):
             return None
         nbad = lambda sh: sum(1 for f in explore(sh, TopAbs_FACE) if check_detail(td_Face(f)))
         b0, f0 = nbad(ri), count_free_edges(ri)
-        n = fix_crossing_vertices(ri, sel)
+        # (the spikes first, and alone if they were all there was)
+        n_s = _unfold_spikes(ri, sel)
+        n = fix_crossing_vertices(ri, sel) if not n_s or any(check_detail(f) for f in sel) else 0
         # the most mending first, then less: lone facets and lenses, lenses
         # only, the vertices alone (each one checked on its own - one island
         # too many mustn't throw away the vertices that were right)
@@ -2234,7 +2332,7 @@ def _mend_for_step(ri, bad, max_dev: float, v_ref: float, part=None):
             if nl and nl not in tried:
                 tried.add(nl)
                 cands.append((cp, nl))
-        if n:
+        if n or n_s:
             cands.append((ri, 0))
         for cp, nl in cands:
             b1, f1 = nbad(cp), count_free_edges(cp)
@@ -2251,7 +2349,7 @@ def _mend_for_step(ri, bad, max_dev: float, v_ref: float, part=None):
             if b1 >= b0 or f1 > f0 or abs(v1 - v0) > max(1e-4 * abs(v0), 1e-3):
                 Log.debug(f"STEP mending refused: invalid faces {b0} -> {b1}, free edges {f0} -> {f1}, volume {v0:.4f} -> {v1:.4f}")
                 continue
-            Log.debug(f"STEP mending: {n} vertices moved to their edges' crossing, {nl} lens slivers and lone facets removed, invalid faces {b0} -> {b1}")
+            Log.debug(f"STEP mending: {n_s} edges over the one before unfolded, {n} vertices moved to their edges' crossing, {nl} lens slivers and lone facets removed, invalid faces {b0} -> {b1}")
             return cp
         return None
     except Exception as ex:
@@ -2271,18 +2369,32 @@ def drop_stray_degenerate(shape):
     a cylinder or a torus with R > r nothing collapses: those edges go, the
     wire stays closed through their vertex. Kept only if no edge comes free
     and a valid part stays valid. Returns (shape, edges removed).
+    ⚠️ ON A B-SPLINE TOO, WHERE IT ISN'T AT A POLE: the reader's caps over
+    a gap between two pcurves (see _close_pcurve_gaps), a micron long where
+    a pole's edge has no length whatever its span in (u, v).
     """
+    def cap(ad, e, f) -> bool:
+        from OCP.BRepAdaptor import BRepAdaptor_Curve2d
+
+        c = BRepAdaptor_Curve2d(e, f)
+        a, b = (c.Value(t) for t in (c.FirstParameter(), c.LastParameter()))
+        P, Du, Dv = gp_Pnt(), gp_Vec(), gp_Vec()
+        ad.D1(0.5 * (a.X() + b.X()), 0.5 * (a.Y() + b.Y()), P, Du, Dv)
+        flat = abs(b.X() - a.X()) * Du.Magnitude() + abs(b.Y() - a.Y()) * Dv.Magnitude()
+        return flat > 0.0 and ad.Value(a.X(), a.Y()).Distance(ad.Value(b.X(), b.Y())) > 0.1 * flat
+
     rs = BRepTools_ReShape()
     n = 0
     for f in explore(shape, TopAbs_FACE):
         f = td_Face(f)
         ad = BRepAdaptor_Surface(f, True)
         t = ad.GetType()
-        if not (t in (GeomAbs_Plane, GeomAbs_Cylinder) or (t == GeomAbs_Torus and ad.Torus().MajorRadius() > ad.Torus().MinorRadius())):
+        free = t == _GeomAbs.GeomAbs_BSplineSurface
+        if not (free or t in (GeomAbs_Plane, GeomAbs_Cylinder) or (t == GeomAbs_Torus and ad.Torus().MajorRadius() > ad.Torus().MinorRadius())):
             continue
         for e in explore(f, TopAbs_EDGE):
             e = td_Edge(e)
-            if bt_Degenerated(e):
+            if bt_Degenerated(e) and (not free or cap(ad, e, f)):
                 rs.Remove(td_Edge(e.Oriented(TopAbs_FORWARD)))
                 n += 1
     if not n:
@@ -2366,13 +2478,131 @@ def _close_pcurve_gaps(f) -> int:
             except Exception:
                 continue
             old.append((e, c))
-            bld.UpdateEdge(e, bs, f, bt_Tolerance(e))
+            # (the end moved by a micron may pass a tolerance the edge already filled: test19's circle, 4.4e-3 off its
+            # fillet under 4.1e-3, came out invalid and kept its gap)
+            tol, surf, g = float(bt_Tolerance(e)), _st(BRep_Tool, "Surface")(f), BRepAdaptor_Curve(e)
+            off = max(surf.Value(q.X(), q.Y()).Distance(g.Value(x)) for q, x in ((bs.Value(x), x) for x in np.linspace(a, b, 45)))
+            tol = max(tol, min(1.05 * off, 1.5 * tol))
+            bld.UpdateEdge(e, bs, f, tol)
+            for w in (te_FirstVertex(e), te_LastVertex(e)):
+                bld.UpdateVertex(w, tol)
             n += 1
     if n and not is_valid(f):
         for e, c in old:
             bld.UpdateEdge(e, c, f, bt_Tolerance(e))
         return 0
     return n
+
+
+def _next_crossings(f, n: int = 41) -> list:
+    """(edge, next edge, share of the first left after the crossing, share of the second before it) where the pcurves of
+    two consecutive edges of f cross away from the vertex they share"""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve2d
+
+    out = []
+    for w in explore(f, TopAbs_WIRE):
+        x = _BRepTools.BRepTools_WireExplorer(td_Wire(w), f)
+        E, S = [], []
+        while x.More():
+            E.append(td_Edge(x.Current()))
+            x.Next()
+        try:
+            for e in E:
+                c = BRepAdaptor_Curve2d(e, f)
+                U = np.array([(q.X(), q.Y()) for q in (c.Value(t) for t in np.linspace(c.FirstParameter(), c.LastParameter(), n))])
+                S.append(U[::-1] if e.Orientation() == TopAbs_REVERSED else U)
+        except Exception:
+            continue
+        for i in range(len(S) if len(S) > 2 else len(S) - 1):
+            A, B = S[i], S[(i + 1) % len(S)]
+            if np.linalg.norm(A[-1] - B[0]) > 1e-2 * max(np.ptp(A, axis=0).max(), np.ptp(B, axis=0).max()):
+                continue  # (a seam)
+            r, s, d = (A[1:] - A[:-1])[:, None], (B[1:] - B[:-1])[None], B[None, :-1] - A[:-1, None]
+            k = r[..., 0] * s[..., 1] - r[..., 1] * s[..., 0]
+            with np.errstate(all="ignore"):
+                a = (d[..., 0] * s[..., 1] - d[..., 1] * s[..., 0]) / k
+                b = (d[..., 0] * r[..., 1] - d[..., 1] * r[..., 0]) / k
+            hit = (a >= 0) & (a <= 1) & (b >= 0) & (b <= 1) & (k != 0)
+            hit[-1, 0] = False  # (the vertex itself)
+            if hit.any():
+                ia, ib = np.nonzero(hit)
+                out.append((E[i], E[(i + 1) % len(S)], 1.0 - float((ia + a[ia, ib]).min()) / (n - 1), float((ib + b[ia, ib]).max()) / (n - 1)))
+    return out
+
+
+def _straighten_pcurve(f, e, share: float, at_end: bool, max_tol: float, n: int = 200) -> bool:
+    """The pcurve of e on f made straight in (u, v) over that share of it, at its end (as the face runs it) or its start,
+    if e's tolerance then stays within max_tol"""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve2d
+
+    c, g = BRepAdaptor_Curve2d(e, f), BRepAdaptor_Curve(e)
+    if e.Orientation() == TopAbs_REVERSED:
+        at_end = not at_end
+    t = np.linspace(c.FirstParameter(), c.LastParameter(), n)
+    U = np.array([(q.X(), q.Y()) for q in (c.Value(x) for x in t)])
+    k = min(n - 1, int(math.ceil(share * (n - 1))))
+    s = np.linspace(0.0, 1.0, k + 1)[:, None]
+    if at_end:
+        U[n - 1 - k:] = U[n - 1 - k] * (1.0 - s) + U[-1] * s
+    else:
+        U[:k + 1] = U[0] * (1.0 - s) + U[k] * s
+    surf = _st(BRep_Tool, "Surface")(f)
+    tol = max(float(bt_Tolerance(e)), 1.05 * max(surf.Value(float(u), float(v)).Distance(g.Value(x)) for (u, v), x in zip(U, t)))
+    if tol > max_tol:
+        return False
+    P, K, M = TColgp_Array1OfPnt2d(1, n), TColStd_Array1OfReal(1, n), TColStd_Array1OfInteger(1, n)
+    for i in range(n):
+        P.SetValue(i + 1, gp_Pnt2d(float(U[i, 0]), float(U[i, 1])))
+        K.SetValue(i + 1, float(t[i]))
+        M.SetValue(i + 1, 2 if i in (0, n - 1) else 1)
+    bld = BRep_Builder()
+    bld.UpdateEdge(e, Geom2d_BSplineCurve(P, K, M, 1), f, tol)
+    for v in (te_FirstVertex(e), te_LastVertex(e)):
+        bld.UpdateVertex(v, tol)
+    return True
+
+
+def _uncross_pcurves(shape, defl: float):
+    """
+    (copy of shape, faces mended): on the faces that don't triangulate, two edges meeting at a cusp whose pcurves cross
+    before it get them straight from the cusp to just past the crossing - two straight lines from one point don't cross.
+    ⚠️ EACH WITHIN ITS TOLERANCE, THE TWO TOGETHER A LOOP. test12's fillet (20.4 mm2) runs out between two edges 3
+    degrees apart, 0.0155 mm of tolerance each: their projections crossed 0.32 mm before the tip. Valid for BRepCheck,
+    right area, and no triangle at all under a deflection of 0.008.
+    """
+    sets = ((defl, 0.5), (defl, 0.1), (5.0 * defl, 0.1), (10.0 * defl, 0.3))
+    bad = [i for i in unmeshable_faces(copy_shape(shape), defl, sets) if i >= 0]
+    F = explore(shape, TopAbs_FACE)
+    todo = [i for i in bad if _next_crossings(td_Face(F[i]))]
+    if not todo:
+        return shape, set()
+
+    def score(f) -> int:
+        return sum(_face_meshes(copy_shape(f), d_, a_) for d_, a_ in sets)
+
+    def mend(f) -> bool:
+        ok = True
+        for e, g, a, b in _next_crossings(f):
+            top = max(2.0 * float(bt_Tolerance(e)), 2.0 * float(bt_Tolerance(g)), defl)
+            ok = _straighten_pcurve(f, e, min(1.0, 1.3 * a), True, top) and _straighten_pcurve(f, g, min(1.0, 1.3 * b), False, top) and ok
+        return ok and not _next_crossings(f) and is_valid(f)
+
+    good = []
+    for i in todo:
+        try:
+            g = td_Face(copy_shape(F[i]))
+            if mend(g) and score(g) > score(F[i]):
+                good.append(i)
+        except Exception as ex:
+            Log.debug(f"pcurves uncrossed: {type(ex).__name__}: {ex}")
+    if not good:
+        return shape, set()
+    out = copy_shape(shape)
+    G = explore(out, TopAbs_FACE)
+    done = {i for i in good if mend(td_Face(G[i]))}
+    if not done or count_free_edges(out) > count_free_edges(shape) or (is_valid(shape) and not is_valid(out)):
+        return shape, set()
+    return out, done
 
 
 def _close_reader_gaps(shape, ri, defl: float):
@@ -2397,7 +2627,7 @@ def _close_reader_gaps(shape, ri, defl: float):
         return sum(_face_meshes(copy_shape(f), d_, a_) for d_, a_ in sets)
 
     todo = []
-    with _QuietStep() as q:
+    with _QuietStep(_file_precision(shape)) as q:
         for i in unmeshable_faces(ri, defl, sets):
             if not 0 <= i < len(A):
                 continue
@@ -2417,7 +2647,275 @@ def _close_reader_gaps(shape, ri, defl: float):
     return out, done
 
 
+def _split_edge(e, t: float):
+    """edge e (FORWARD) cut at t: its two halves, in the curve's direction, and the vertex between them. Their pcurves are e's."""
+    bb = BRep_Builder()
+    c, t0, t1 = edge_curve(e)
+    V = TopoDS_Vertex()
+    bb.MakeVertex(V, c.Value(t), 2.0 * float(bt_Tolerance(e)) + 1e-7)  # (the pcurves too must end in it)
+    a, b = te_FirstVertex(e), te_LastVertex(e)
+    two = []
+    for p, q, v0, v1 in ((t0, t, a, V), (t, t1, V, b)):
+        h = td_Edge(e.EmptyCopied().Oriented(TopAbs_FORWARD))
+        bb.Add(h, v0.Oriented(TopAbs_FORWARD))
+        bb.Add(h, v1.Oriented(TopAbs_REVERSED))
+        bb.Range(h, p, q)
+        bb.UpdateEdge(h, 1.2 * float(bt_Tolerance(e)) + 1e-7)  # (BRepCheck samples each half anew: a hair over e's own tolerance)
+        two.append(h)
+    return two, V
+
+
+def _reseam_face(shape, f):
+    """
+    shape with the seam of f - a cylinder or a cone all the way round - moved to where its boundary leaves the most room,
+    or None. The rims are cut there, in the faces next door too, if they have no vertex.
+    ⚠️ A SEAM NEXT TO A NOTCH IS A SLIVER OF THE FACE. test24's cone (114 mm2) had its seam end on the corner of a
+    neighbour's notch, whose side leaned 0.018 mm away from it: valid, right area, and 11 mm2 of triangles in every
+    viewer. It had meshed when it was made; the neighbour was converted after it.
+    """
+    from OCP.Geom2d import Geom2d_Line
+    from OCP.gp import gp_Dir2d, gp_Pnt2d, gp_Vec2d
+
+    # (on a copy: the edges left whole get their pcurves of this face shifted)
+    i_f = next(i for i, q in enumerate(explore(shape, TopAbs_FACE)) if q.IsSame(f))
+    shape = copy_shape(shape)
+    f = td_Face(explore(shape, TopAbs_FACE)[i_f])
+    ad = BRepAdaptor_Surface(td_Face(f))
+    kind = ad.GetType()
+    if kind not in (_GeomAbs.GeomAbs_Cone, _GeomAbs.GeomAbs_Cylinder):
+        return None
+    F = td_Face(f.Oriented(TopAbs_FORWARD))
+    s = ad.Cone() if kind == _GeomAbs.GeomAbs_Cone else ad.Cylinder()
+    ax = s.Position()
+    O, X, Y, Z = (np.array([q.X(), q.Y(), q.Z()]) for q in (ax.Location(), ax.XDirection(), ax.YDirection(), ax.Direction()))
+    cosa = math.cos(s.SemiAngle()) if kind == _GeomAbs.GeomAbs_Cone else 1.0
+
+    def uv(P):
+        d = np.atleast_2d(P) - O
+        return np.arctan2(d @ Y, d @ X), (d @ Z) / cosa
+
+    # the boundary without the seam, in closed chains of (edge, forward in the face, samples)
+    closed, degen = _st(BRep_Tool, "IsClosed"), _st(BRep_Tool, "Degenerated")
+    seams, sides = [], []
+    for e in explore(F, TopAbs_EDGE):
+        e = td_Edge(e)
+        if degen(e):
+            return None
+        if closed(e, F):
+            seams.append(e)
+            continue
+        c, t0, t1 = edge_curve(e)
+        if c is None:
+            return None
+        ts = np.linspace(t0, t1, 65)
+        P = np.array([(q.X(), q.Y(), q.Z()) for q in (c.Value(float(t)) for t in ts)])
+        fwd = e.Orientation() == TopAbs_FORWARD
+        g = td_Edge(e.Oriented(TopAbs_FORWARD))
+        ends = (te_FirstVertex(g), te_LastVertex(g))
+        sides.append((g, fwd, P if fwd else P[::-1], ts if fwd else ts[::-1], ends if fwd else ends[::-1]))
+    if not seams or not sides:
+        return None
+    left, chains = list(range(len(sides))), []
+    while left:
+        ch = [left.pop(0)]
+        while not sides[ch[-1]][4][1].IsSame(sides[ch[0]][4][0]):
+            nx = [k for k in left if sides[k][4][0].IsSame(sides[ch[-1]][4][1])]
+            if len(nx) != 1:
+                return None  # (rims that touch at a vertex)
+            left.remove(nx[0])
+            ch.append(nx[0])
+        chains.append(ch)
+    U = [uv(q[2])[0] for q in sides]
+    step = [np.angle(np.exp(1j * np.diff(u))) for u in U]
+    turns = [round(sum(float(step[k].sum()) for k in ch) / (2 * math.pi)) for ch in chains]
+    one, two = [c for c, t in zip(chains, turns) if t == 1], [c for c, t in zip(chains, turns) if t == -1]
+    if len(one) != 1 or len(two) != 1 or any(t not in (0, 1, -1) for t in turns):
+        return None
+    rims, holes = (one[0], two[0]), [k for c, t in zip(chains, turns) if t == 0 for k in c]
+
+    def hits(k, u0):
+        """where side k crosses u0: the first sample of each crossing"""
+        d = np.angle(np.exp(1j * (U[k] - u0)))
+        return np.flatnonzero((d[:-1] * d[1:] <= 0.0) & (np.abs(d[:-1]) < 1.0) & (np.abs(d[1:]) < 1.0) & (d[:-1] != d[1:]))
+
+    # the widest interval of u crossed once by each rim, and by nothing else: far from every corner, and from what leans
+    ug = np.linspace(-math.pi, math.pi, 1440, endpoint=False) + 1.234e-3
+    free = np.array([all(sum(len(hits(k, u)) for k in r) == 1 for r in rims) and not any(len(hits(k, u)) for k in holes) for u in ug])
+    single = lambda r: len(r) == 1  # (a whole circle: its own vertex is the seam's)
+    corners = [uv(sides[k][2][0])[0][0] for r in rims if not single(r) for k in r] + [uv(sides[k][2][0])[0][0] for k in holes]
+    away = np.array([min([abs(np.angle(np.exp(1j * (u - c)))) for c in corners] or [math.pi]) for u in ug])
+    away = np.minimum(away, np.array([min([abs(np.angle(np.exp(1j * (u - w)))) for w in ug[~free]] or [math.pi]) for u in ug]))
+    away[~free] = -1.0
+    if away.max() < 0.02:
+        return None
+    u0 = float(ug[int(np.argmax(away))])
+
+    bb, rs, V, new_rims = BRep_Builder(), BRepTools_ReShape(), [], []
+    faces = [td_Face(q) for q in explore(shape, TopAbs_FACE)]
+    for r in rims:
+        k = next(k for k in r if len(hits(k, u0)))
+        g, fwd, P, ts, _ = sides[k]
+        c, t0, t1 = edge_curve(g)
+        i = int(hits(k, u0)[0])
+        off = lambda t: float(np.angle(np.exp(1j * (uv([c.Value(t).X(), c.Value(t).Y(), c.Value(t).Z()])[0][0] - u0))))
+        a, b = float(ts[i]), float(ts[i + 1])
+        fa = off(a)
+        for _ in range(60):
+            m = 0.5 * (a + b)
+            fm = off(m)
+            a, b, fa = (m, b, fm) if fa * fm > 0 else (a, m, fa)
+        t = 0.5 * (a + b)
+        if single(r):
+            # (a whole circle between this face and a plane only: it starts at the seam, nothing is cut)
+            mates = [q for q in faces if not q.IsSame(f) and any(x.IsSame(g) for x in explore(q, TopAbs_EDGE))]
+            d = np.array([c.Value(t).X(), c.Value(t).Y(), c.Value(t).Z()])
+            (ua,), (va,) = uv(d)
+            v_all = uv(P)[1]
+            if BRepAdaptor_Curve(g).GetType() == _GeomAbs.GeomAbs_Circle and len(mates) == 1 and face_surface_type(mates[0]) == _GeomAbs.GeomAbs_Plane and np.ptp(v_all) < 1e-7:
+                way = 1.0 if (r is rims[0]) == fwd else -1.0  # (how u goes along the circle: the first rim's grows)
+                W_ = TopoDS_Vertex()
+                bb.MakeVertex(W_, c.Value(t), 2.0 * max(float(bt_Tolerance(g)), 1e-7))
+                h = TopoDS_Edge()
+                bb.MakeEdge(h, c, float(bt_Tolerance(g)))
+                bb.Add(h, W_.Oriented(TopAbs_FORWARD))
+                bb.Add(h, W_.Oriented(TopAbs_REVERSED))
+                bb.Range(h, t, t + 2 * math.pi)
+                bb.UpdateEdge(h, Geom2d_Line(gp_Pnt2d(ua - way * t, va), gp_Dir2d(way, 0.0)), F, float(bt_Tolerance(g)))
+                rs.Replace(g, h)
+                V.append(W_)
+                new_rims.append([(h, fwd)])
+                continue
+        halves, W_ = _split_edge(g, t)
+        w = _TopoDS.TopoDS_Wire()
+        bb.MakeWire(w)
+        for h in halves:
+            bb.Add(w, h)
+        rs.Replace(g, w)
+        V.append(W_)
+        j = r.index(k)
+        first, last = (halves[1], halves[0]) if fwd else (halves[0], halves[1])  # (from the cut on, in the face's turn)
+        new_rims.append([(first, fwd)] + [(sides[q][0], sides[q][1]) for q in r[j + 1:] + r[:j]] + [(last, fwd)])
+    # the pcurves of both rims in the one turn from u0, and the seam on its two sides
+    pc = _st(BRep_Tool, "CurveOnSurface")
+    for q, fw in new_rims[0] + new_rims[1]:
+        p2 = pc(q, F, 0.0, 0.0)
+        p2 = p2[0] if isinstance(p2, tuple) else p2
+        if p2 is None:
+            return None
+        a, b = bt_Range(q)
+        um = 0.5 * (p2.Value(a + 0.499 * (b - a)).X() + p2.Value(a + 0.501 * (b - a)).X())
+        n = math.floor((um - u0) / (2 * math.pi))
+        if n:
+            bb.UpdateEdge(q, p2.Translated(gp_Vec2d(-2 * math.pi * n, 0.0)), F, float(bt_Tolerance(q)))
+    surf = _st(BRep_Tool, "Surface")(F)
+    iso = surf.UIso(u0)
+    pv = [np.array([q.X(), q.Y(), q.Z()]) for q in (_st(BRep_Tool, "Pnt")(v) for v in V)]
+    vs = [float(uv(p)[1][0]) for p in pv]
+    for v, p, t in zip(V, pv, vs):
+        q = iso.Value(t)
+        grow_vertex_tolerance(v, float(np.linalg.norm(p - np.array([q.X(), q.Y(), q.Z()]))))
+    up = vs[1] > vs[0]
+    S = TopoDS_Edge()
+    bb.MakeEdge(S, iso, 1e-7)
+    bb.Add(S, V[0 if up else 1].Oriented(TopAbs_FORWARD))
+    bb.Add(S, V[1 if up else 0].Oriented(TopAbs_REVERSED))
+    bb.Range(S, min(vs), max(vs))
+    far, near = (Geom2d_Line(gp_Pnt2d(u0 + x, 0.0), gp_Dir2d(0.0, 1.0)) for x in (2 * math.pi, 0.0))
+    # (the first rim ends a turn on, and the seam goes from there to the second)
+    bb.UpdateEdge(S, far if up else near, near if up else far, F, 1e-7)
+    ori = lambda x: TopAbs_FORWARD if x else TopAbs_REVERSED
+    w = _TopoDS.TopoDS_Wire()
+    bb.MakeWire(w)
+    for q, fw in new_rims[0] + [(S, up)] + new_rims[1] + [(S, not up)]:
+        bb.Add(w, q.Oriented(ori(fw)))
+    G = td_Face(F.EmptyCopied())
+    bb.Add(G, w)
+    for ch, t in zip(chains, turns):
+        if t == 0:
+            w = _TopoDS.TopoDS_Wire()
+            bb.MakeWire(w)
+            for k in ch:
+                bb.Add(w, sides[k][0].Oriented(ori(sides[k][1])))
+            bb.Add(G, w)
+    # the faces next door first (the cut edges), then this one whole
+    out = BRepTools_ReShape()
+    out.Replace(F, G)
+    for q in faces:
+        if not q.IsSame(f):
+            k0 = td_Face(q.Oriented(TopAbs_FORWARD))
+            k1 = rs.Apply(k0)
+            if not k1.IsSame(k0):
+                out.Replace(k0, k1)
+    return out.Apply(shape)
+
+
+def reseam_unmeshed(shape, defl: float, sets):
+    """(shape with the seams of the closed cones and cylinders that don't triangulate moved, their indices, those that
+    don't triangulate in shape): see _reseam_face"""
+    n0, free0, ok0, moved = count_sub(shape, TopAbs_FACE), count_free_edges(shape), is_valid(shape), []
+    closed = _st(BRep_Tool, "IsClosed")
+    bad = unmeshable_faces(shape, defl, sets)
+    for i in bad:
+        f = td_Face(explore(shape, TopAbs_FACE)[i]) if i >= 0 else None
+        if f is None or not any(closed(td_Edge(e), f) for e in explore(f, TopAbs_EDGE)):
+            continue
+        try:
+            new, a = _reseam_face(shape, f), face_area(f)
+            if new is None or count_sub(new, TopAbs_FACE) != n0 or count_free_edges(new) != free0 or (ok0 and not is_valid(new)):
+                continue
+            G = td_Face(explore(new, TopAbs_FACE)[i])
+            if is_valid(G) and abs(face_area(G) - a) <= 1e-3 * a and all(_face_meshes(copy_shape(G), d, g) for d, g in sets):
+                shape = new
+                moved.append(i)
+        except Exception as ex:
+            Log.debug(f"seam moved: {type(ex).__name__}: {ex}")
+    return shape, moved, set(bad)
+
+
 def write_step_checked(shape, path: str, src: Optional[str] = None, pcurves: bool = False):
+    """
+    _write_step_checked, then the closed cones and cylinders of the file that no viewer triangulates written again with
+    their seam elsewhere (reseam_unmeshed) and their own pcurves. The part as read back.
+    ⚠️ BOTH ARE NEEDED: a cone of 882 mm2, in a turned part of 7050, came back broken with its seam moved but no pcurves,
+    and with its pcurves over the old seam. And the check against the part in memory says nothing where the face was
+    already broken there.
+    """
+    ri = _write_step_checked(shape, path, src=src, pcurves=pcurves)
+    if ri is None or count_sub(ri, TopAbs_FACE) == 0:
+        return ri
+    V = Topo(ri).vpos
+    defl = 2e-5 * float(np.linalg.norm(V.max(axis=0) - V.min(axis=0)))
+    sets = ((defl, 0.5), (defl, 0.1), (10.0 * defl, 0.3))
+    new, moved, bad0 = reseam_unmeshed(ri, defl, sets)
+    if not moved:
+        return ri
+    with open(path, "rb") as h:
+        before = h.read()
+    area = lambda sh, ix: sum(face_area(td_Face(explore(sh, TopAbs_FACE)[i])) for i in ix)
+    keep, best = set(moved) | _fragile_faces(new, 10.0 * defl), None
+    for _ in range(3):
+        write_step(new if pcurves else _strip_pcurves(new, keep), path, src=src, pcurves=True)
+        r = read_step(path)[0]
+        if count_sub(r, TopAbs_FACE) != count_sub(ri, TopAbs_FACE):
+            lost = _lost_faces(new, r, 50.0 * defl) - keep
+        else:
+            bad = set(unmeshable_faces(r, defl, sets))
+            if (is_valid(r) or not is_valid(ri)) and count_free_edges(r) <= count_free_edges(ri) and area(r, bad) < area(ri, bad0):
+                best = r
+            lost = bad - bad0 - keep  # (broken by this file: their pcurves too)
+        Log.debug(f"seams moved: pcurves on {len(keep)} faces, {len(lost)} more broken")
+        if pcurves or not lost or best is not None and area(r, lost) < 1e-3 * area(ri, moved):
+            break
+        keep, best = keep | lost, None
+    if best is None:
+        with open(path, "wb") as h:
+            h.write(before)
+        return ri
+    Log.info(f"{len(moved)} closed faces that didn't triangulate written with their seam moved")
+    return best
+
+
+def _write_step_checked(shape, path: str, src: Optional[str] = None, pcurves: bool = False):
     """
     write_step, then read back. Without pcurves the file is checked and, if
     it came back worse than the part in memory, written again with the
@@ -2470,17 +2968,30 @@ def write_step_checked(shape, path: str, src: Optional[str] = None, pcurves: boo
             k = k | lost
         return r_
 
-    ri = wr(shape)
-    closed = _close_reader_gaps(shape, ri, defl) if ri is not None and is_valid(ri) else None
-    if closed is not None:
-        whole, (sh_c, done) = shape, closed  # (whole kept alive: frag goes by id)
-        frag[id(sh_c)] = fragile(whole) | done
-        ri_c = wr(sh_c)
-        if count_sub(ri_c, TopAbs_FACE) == count_sub(ri, TopAbs_FACE) and is_valid(ri_c) and count_free_edges(ri_c) <= count_free_edges(ri):
+    whole = []  # (the parts replaced, kept alive: frag goes by id)
+
+    def close_gaps(sh, r):
+        """(sh, r), or the two with the faces the reader breaks closed at their vertices"""
+        closed = _close_reader_gaps(sh, r, defl) if r is not None and is_valid(r) else None
+        if closed is None:
+            return sh, r
+        whole.append(sh)
+        sh_c, done = closed
+        frag[id(sh_c)] = fragile(sh) | done
+        r_c = wr(sh_c)
+        if count_sub(r_c, TopAbs_FACE) == count_sub(r, TopAbs_FACE) and is_valid(r_c) and count_free_edges(r_c) <= count_free_edges(r):
             Log.info(f"{len(done)} faces written with their pcurves closed at the vertices: read back with gaps, they don't mesh")
-            shape, ri = sh_c, ri_c
-        else:
-            ri = wr(whole)
+            return sh_c, r_c
+        whole.append(sh_c)
+        return sh, wr(sh)
+
+    new, done = _uncross_pcurves(shape, defl)
+    if done:
+        Log.info(f"{len(done)} faces with two pcurves crossing at a cusp, uncrossed: they didn't mesh")
+        frag[id(new)] = _fragile_faces(new, 10.0 * defl) | done
+        whole.append(shape)
+        shape = new
+    shape, ri = close_gaps(shape, wr(shape))
     # (only the faces that triangulate worse than in memory: a few did
     # already, and the pcurves aren't what's wrong with them)
     base_bad = set(unmeshable_faces(copy_shape(shape), defl))
@@ -2499,7 +3010,7 @@ def write_step_checked(shape, path: str, src: Optional[str] = None, pcurves: boo
     # not (see fix_crossing_vertices, remove_lens_holes). Mended on a copy,
     # kept only if the part stays valid, closed, of the same volume, and
     # the file reads back better.
-    if sc[0] == 1 and bad and is_valid(shape):
+    if sc[0] == 1 and bad and _faces_valid(shape):
         fixed = _mend_for_step(ri, bad, 10.0 * defl, shape_volume(shape), shape)
         if fixed is not None:
             ri_f = wr(fixed)
@@ -2512,14 +3023,16 @@ def write_step_checked(shape, path: str, src: Optional[str] = None, pcurves: boo
                 shape, ri, sc, why, bad, base_bad = fixed, ri_f, sc_f, why_f, bad_f, base_f
                 mended = True
                 if sc == (0, 0, 0):
-                    return ri
+                    # (the gaps again: nothing was closed on the invalid file, and the mended part holds the reader's
+                    # degenerated edges over them - test19's fillet, 8.4 mm2, a hole at three settings out of six)
+                    return close_gaps(drop_stray_degenerate(shape)[0], ri)[1]
             else:
                 wr(shape)
     # (still invalid: arcs that cross before their common vertex, see
     # _join_arc_ends. Judged only once written and read back - the pcurves
     # next door still follow the old arcs - and again on what comes back:
     # test9's twin lens on the other side only broke in the second file)
-    if sc[0] == 1 and bad and is_valid(shape):
+    if sc[0] == 1 and bad and _faces_valid(shape):
         # (from the file: _mend_for_step works on ri in place)
         cur, cp = read_step(path)[0], None
         left, v0 = {i for i, f in enumerate(explore(cur, TopAbs_FACE)) if not is_valid(f)}, shape_volume(cur)

@@ -153,7 +153,9 @@ def _known_prim(row: np.ndarray, P: np.ndarray) -> Optional[Prim]:
 
 def _known_chains(g: int, P: np.ndarray, T: np.ndarray, across, prims: Dict[int, Prim], turn: float = 25.0) -> list:
     """the border of known face g (its points P, triangles T) as _rim_points wants it: cut where the neighbour changes
-    (across: of the side a -> b of g, the face beyond) and at corners"""
+    (across: of the side a -> b of g, the face beyond) and at corners.
+    ⚠️ NOT ROUND A SPOT _one_sheet LEFT OUT: beyond it is g itself, and curves through its sides bent the sheets of
+    test27's two ribbons 0.1 mm off"""
     out = []
     for L in _tri_loops(T) or []:
         m = len(L)
@@ -162,9 +164,11 @@ def _known_chains(g: int, P: np.ndarray, T: np.ndarray, across, prims: Dict[int,
         D = np.roll(Q, -1, axis=0) - Q
         D = D / np.maximum(np.linalg.norm(D, axis=1), 1e-300)[:, None]
         cut = [k for k in range(m) if nb[k] != nb[k - 1] or float(D[k] @ D[k - 1]) < math.cos(math.radians(turn))]
-        if not cut:
+        if not cut and nb[0] != g:
             out.append((L + [L[0]], True, prims.get(int(nb[0]))))
         for i, k in enumerate(cut):
+            if nb[k] == g:
+                continue
             e = cut[(i + 1) % len(cut)]
             e = e if e > k else e + m
             out.append(([L[j % m] for j in range(k, e + 1)], False, prims.get(int(nb[k]))))
@@ -180,8 +184,13 @@ def _sheet_task(h: "Hint", topo, G: List[int], tol_fit: float, chains=None) -> t
     P, k = np.unique(np.round(h.tris.reshape(-1, 3), 9), axis=0, return_inverse=True)
     T = k.reshape(-1, 3)
     T = T[(T[:, 0] != T[:, 1]) & (T[:, 1] != T[:, 2]) & (T[:, 2] != T[:, 0])]
+    whole = P[T]
+    if _tri_loops(T) is None:
+        T = _one_sheet(T)
+        P, k = P[np.unique(T)], np.unique(T, return_inverse=True)[1]
+        T = k.reshape(-1, 3)
     ch = chains(P, T) if chains is not None else []
-    Q = P[T]
+    Q = whole  # (all of it, what _one_sheet left out too)
     at = np.vstack([Q.mean(axis=1), *(0.5 * (Q[:, j] + Q[:, (j + 1) % 3]) for j in range(3))])
     return (P, T, tol_fit, at, max(_hint_check_tol(tol_fit), 1.5 * _chord_sag(topo, G)), _rim_points(P, ch, tol_fit),
             np.array([c[0] for c in ch if len(c[0]) == 2], int).reshape(-1, 2))
@@ -289,7 +298,7 @@ def known_regions(topo, own: np.ndarray, tol_fit: float, max_edge_tol: float, en
                 refused = True
             continue
         pr = _known_prim(h.row, P)
-        if pr is not None and _worst(pr, P) > max(KNOWN_NEAR, 4.0 * MESH_ERR):
+        if pr is not None and _worst(pr, P) > max(2.0 * KNOWN_NEAR, 4.0 * MESH_ERR):  # (twice: see stl_order._nearly)
             pr = None
         if pr is None and h.row[9] <= KNOWN_FEW:
             pr = fit_hint_quadric("auto", topo.verts, topo.norms, topo.areas, G, tol_fit)

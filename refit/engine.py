@@ -51,6 +51,7 @@ class Engine:
         self.sag_turn = None  # (sag per mm of radius, largest radius, [(radius, sag)]): _measure_mesh_turn
         self.min_faces_hint = 4  # the segmentation's min_faces (run_phase)
         self.log: List[str] = []
+        self._in_line, self._seam_skip, self._seam_used = False, set(), None  # (see _other_seams)
 
     # --- analytic primitives of the neighbors ---------------------------------
     def prim_of_face(self, i: int) -> Optional["Prim"]:
@@ -389,19 +390,39 @@ class Engine:
                 # ⚠️ ...AND A KNOWN FACE'S BY THE FACE THEY ARE OF: a neighbour's rim made an arc took vertices from a
                 # merged facet of test12's planes, and it was no longer found by them
                 h = getattr(R, "forced", None)
-                if h is None or not h.known:
+                if h is not None and h.known:
+                    lo, hi = h.tris.reshape(-1, 3).min(axis=0) - eps, h.tris.reshape(-1, 3).max(axis=0) + eps
+                    near = [i for i in np.flatnonzero(np.all((C >= lo) & (C <= hi), axis=1)).tolist() if topo.planar[i]]
+                    own = known_owner([topo.faces[i] for i in near], [topo.pverts[i] for i in near], [topo.norms[i] for i in near], [topo.areas[i] for i in near])
+                    g = HINTS.index(h)
+                    G = [i for i, k in zip(near, own.tolist()) if k == g]
+                    if sum(topo.areas[i] for i in G) >= 0.98 * float(h.areas.sum()):
+                        R.faces, R.fobjs = G, [topo.faces[i] for i in G]
+                        return
+                # (not a plane's: its outline is then the neighbour's curve and the facet's sides at once, and test23's
+                # end faces crossed themselves, a blend's 12 mm border beside them in five pieces)
+                if R.prim.kind != PLANE:
+                    hit = self._less_vertices(V, face_area(fo[j]), C, eps)
+                if hit is None:
                     return
-                lo, hi = h.tris.reshape(-1, 3).min(axis=0) - eps, h.tris.reshape(-1, 3).max(axis=0) + eps
-                near = [i for i in np.flatnonzero(np.all((C >= lo) & (C <= hi), axis=1)).tolist() if topo.planar[i]]
-                own = known_owner([topo.faces[i] for i in near], [topo.pverts[i] for i in near], [topo.norms[i] for i in near], [topo.areas[i] for i in near])
-                g = HINTS.index(h)
-                G = [i for i, k in zip(near, own.tolist()) if k == g]
-                if sum(topo.areas[i] for i in G) < 0.98 * float(h.areas.sum()):
-                    return
-                R.faces, R.fobjs = G, [topo.faces[i] for i in G]
-                return
             fo[j] = topo.faces[hit]
         R.fobjs = fo
+
+    def _less_vertices(self, V: np.ndarray, area: float, C: np.ndarray, eps: float) -> Optional[int]:
+        """
+        The planar face on the vertices V but for some of them, its area within 2% of `area`; None if there isn't one.
+        ⚠️ A NEIGHBOUR'S RIM MADE ONE CURVE TAKES THE VERTICES ALONG IT: a facet of test17's knob lost some to a blend's,
+        and the knob, 442 facets, was turned away for that one: two cylinders and 32 flats.
+        """
+        topo = self.topo
+        lo, hi = V.min(axis=0) - eps, V.max(axis=0) + eps
+        for k in np.flatnonzero(np.all((C >= lo) & (C <= hi), axis=1)).tolist():
+            if not topo.planar[k] or abs(topo.areas[k] - area) > 0.02 * area:
+                continue
+            W = np.unique(face_vertices(topo.faces[k]).round(9), axis=0)
+            if 3 <= len(W) < len(V) and all(np.abs(V - w).max(axis=1).min() <= eps for w in W):
+                return k
+        return None
 
     def facet_cap(self, R: Region):
         """(how deep R's facets may sag below its surface - the mesh's chords elsewhere, see run_phase - or None,
@@ -484,6 +505,8 @@ class Engine:
         ok, why = self._safe(R, strict_hole)
         if not ok and self.verbose:
             Log.debug(f"    first strategy: {why}")
+        if not ok and self._known and R.closed_u and R.prim.kind == AXIAL and abs(R.prim.slope) > 1e-9 and ("twice" in why or "invalid face" in why or "mesh" in why):
+            ok, why = self._other_seams(R, strict_hole, why)
         # ⚠️ SECOND STRATEGY: if the planar neighbor rebuilt with the exact
         # arc comes out invalid (or the orientation doesn't work out, which
         # is the same case seen from the other attempt), retry leaving the
@@ -900,7 +923,7 @@ class Engine:
                         # interior vertices disappear along with the curve.
                         try:
                             sn = bt_Surface(topo.faces[ch.nb], TopLoc_Location())
-                            gen = intersection_curves(surf, sn, self.tol_fit)
+                            gen = [g for g in intersection_curves(surf, sn, self.tol_fit) if not cusped(g, P)]
                             seg_len = float(np.median(np.linalg.norm(np.diff(P, axis=0), axis=1)))
                             loose = max(self.tol_curve, 2.0 * seg_len, 2.0 * R.sag)
                             cv = choose_curve(gen, P, loose, arc_tol=loose)
@@ -1188,6 +1211,8 @@ class Engine:
             return False, (f"polygonal edge tolerance {worst_edge_tol:.1e} > ceiling {tol_cap:.1e}")
 
         det = check_detail(F)
+        if det == ["face:SelfIntersectingWire"] and self._ease_corners(F, bump_vertex):
+            det = check_detail(F)
         if det:
             if self.verbose:
                 self._dump_face(F)
@@ -1218,6 +1243,10 @@ class Engine:
             return False, f"tolerance {mt:.1e} on the new face beyond the ceiling {tol_cap:.1e}"
         # (a noisy mesh's closed face can pass all this with its seam out of line, and be a hole in any viewer)
         if MESH_ERR > 0.0 and R.closed_u and not _face_meshes(copy_shape(F), 2e-5 * self.diag, 0.1):
+            self._restore_all(vtol_backup)
+            return False, "the closed face doesn't mesh"
+        # (nor does a cone's, at times, over a seam a millionth of a radian off its ends: see _other_seams)
+        if self._known and R.closed_u and prim.kind == AXIAL and abs(prim.slope) > 1e-9 and not all(_face_meshes(copy_shape(F), 2e-4 * self.diag, a) for a in (0.1, 0.3)):
             self._restore_all(vtol_backup)
             return False, "the closed face doesn't mesh"
         a_mesh = float(sum(topo.areas[i] for i in rf))
@@ -1567,6 +1596,8 @@ class Engine:
         # the misalignment becomes the vertices' tolerance
         pairs = [(a, int(np.argmin(D[a]))) for a in range(len(c1))]
         pairs = [(a, b) for a, b in pairs if Dm[a, b] <= self.max_edge_tol]
+        if self._seam_skip:  # (see _other_seams)
+            pairs = [(a, b) for a, b in pairs if c1[a] not in self._seam_skip] or pairs
         crossing = False
         if pairs:
             cap = 10.0 * self.max_edge_tol
@@ -1577,17 +1608,19 @@ class Engine:
             _, _, cl, _, ia, ib = max(scored)
             crossing = cl < 0  # every aligned seam cuts the boundary: a path of mesh edges instead
         A, B = c1[ia], c2[ib]
+        self._seam_used = A
         # ⚠️ THE SEAM OF A WHOLE FACE LANDS WHERE ITS RIMS' VERTICES FACE EACH OTHER. The chains' ends are where the
         # neighbours change, and need not: test12's two o3.4 holes, their bottom rim cut at the four quarters by the
         # neighbours and the top one at the two ends of the slope that cuts it, had none in line, and the path of mesh
         # edges between two of those went down to the bottom rim and up again twice - a wire crossing itself, 51 flats
         # for every hole since October. The vertices along the chains do face each other, one strip after the other
         # (the CAD's own seam is on one of them): the chain is cut there.
-        if (Dm[ia, ib] > self.max_edge_tol or crossing) and getattr(self, "_known", False):
+        exact = self._in_line  # (see _line_up_rims)
+        if (Dm[ia, ib] > self.max_edge_tol or crossing or exact) and getattr(self, "_known", False):
             v1_, v2_ = (sorted({v for ch in L.chains for v in ch.verts}) for L in (L1, L2))
             a1, a2 = sp.uv(topo.vpos[v1_])[0], sp.uv(topo.vpos[v2_])[0]
             D_ = np.abs(np.angle(np.exp(1j * (a2[None, :] - a1[:, None])))) * r_eff
-            near = [(float(D_[a, b]), v1_[a], v2_[b]) for a in range(len(v1_)) for b in [int(np.argmin(D_[a]))] if D_[a, b] <= self.max_edge_tol]
+            near = [(float(D_[a, b]), v1_[a], v2_[b]) for a in range(len(v1_)) for b in [int(np.argmin(D_[a]))] if D_[a, b] <= (1e-6 if exact else self.max_edge_tol)]
             near = [(self._seam_clearance(loops, sp, a, b, r_eff) >= 0, -self._seam_overhang(loops, sp, a, b), -d, a, b) for d, a, b in near]
             # (or, no two of them in line, a side of the mesh from one rim to the other, its ends alone on them: test11's
             # o5.4 bore, a ring with two tongues, the rim between them cut at other angles)
@@ -1638,6 +1671,31 @@ class Engine:
             if ch.closed:
                 rotate(ch, B)
         return ""
+
+    def _ease_corners(self, F, bump_vertex) -> bool:
+        """
+        ⚠️ TWO EDGES CROSSING BESIDE THE VERTEX THEY SHARE. One of test17's five equal r 8.5 / r 2 fillets was refused
+        as SelfIntersectingWire: the pcurve of a mesh side started 7e-7 mm under the arc it meets (the float32 noise of
+        the STL) and crossed it 1e-6 mm from their vertex, whose tolerance was 9.7e-7. Every such vertex is given some
+        more room, up to the fit's tolerance (True: something was changed, the face is to be checked again).
+        """
+        done = False
+        for w in explore(F, TopAbs_WIRE):
+            for _ in range(8):
+                a, b = TopoDS_Edge(), TopoDS_Edge()
+                if "NoError" in str(BRepCheck_Wire(td_Wire(w)).SelfIntersect(td_Face(F), a, b, False)) or a.IsNull() or b.IsNull():
+                    break
+                both = [v for v in explore(a, TopAbs_VERTEX) if any(v.IsSame(x) for x in explore(b, TopAbs_VERTEX))]
+                grown = False
+                for v in both:
+                    j = self.topo.vmap.FindIndex(v) - 1
+                    t = 4.0 * float(bt_Tolerance(td_Vertex(v)))
+                    if j >= 0 and t <= self.tol_fit:
+                        bump_vertex(j, t)
+                        grown = done = True
+                if not grown:
+                    break
+        return done
 
     def _dump_face(self, F) -> None:
         """Diagnostics: pcurve of every edge of every wire (endpoints in u,v)."""
@@ -1720,6 +1778,127 @@ class Engine:
         self._ring_vertex[j] = (V, X)
         return X
 
+    def _other_seams(self, R: Region, strict_hole: bool, why: str) -> Tuple[bool, str]:
+        """
+        A cone all the way round, refused for its seam: from another vertex, else from one put there for it.
+        ⚠️ ONE SEAM IN TWENTY-ODD DOESN'T MESH: a chamfer of test26 (r 2, 45 degrees), sound to BRepCheck, was a hole in
+        any viewer at one deflection and not at the next, from the vertices' float32 rounding alone.
+        """
+        self._seam_skip = set()
+        try:
+            for _ in range(6):
+                if "mesh" not in why or self._seam_used is None or self._seam_used in self._seam_skip:
+                    break
+                self._seam_skip.add(self._seam_used)
+                ok, why = self._safe(R, strict_hole)
+                if ok:
+                    return ok, why
+            self._refresh_fobjs(R)
+            if self._line_up_rims(R):
+                self._in_line, self._seam_skip = True, set()
+                ok, why = self._safe(R, strict_hole)
+                if self.verbose:
+                    Log.debug(f"    a vertex more on a rim, for the seam: {'ok' if ok else why}")
+                return ok, why
+            return False, why
+        finally:
+            self._in_line, self._seam_skip = False, set()
+
+    def _line_up_rims(self, R: Region) -> bool:
+        """
+        A cone all the way round whose rims have no two vertices at one angle: a vertex put on a side of one rim, over one
+        of the other's. False where there is nothing to do.
+        ⚠️ SEE _ring_in_line: a cone's seam a thousandth of a radian off one of its ends is a wire OpenCascade can't
+        follow, and one that slants from vertex to vertex is more than a turn wide, which BRepMesh never lays (half the
+        face missing). Where neither rim is a whole circle no vertex can move, and six cones of test27 (130 to 380 mm2)
+        and two of test24 came out in two halves. A side of the mesh is a chord: a vertex more on it changes nothing.
+        """
+        topo, prim = self.topo, R.prim
+        rf = [topo.face_index(f) for f in R.fobjs]
+        if any(i < 0 for i in rf):
+            return False
+        loops, _ = self.region_loops(rf)
+        rings = [L for L in loops or [] if abs(self._loop_turns(L, prim)) > 0.5]
+        if len(rings) != 2:
+            return False
+        loops = rings + [L for L in loops if all(L is not q for q in rings)]
+        sp = SurfParam(prim)
+        r_eff = max(prim_radius(prim), 1e-6)
+        best = None
+        for one, other in (rings, rings[::-1]):
+            sides = [(k, a, b) for ch in other.chains for k, a, b in zip(ch.edges, ch.verts[:-1], ch.verts[1:])]
+            Pa, Pb = (topo.vpos[np.array(ix)] - prim.center for ix in ([a for _, a, _ in sides], [b for _, _, b in sides]))
+            for A in sorted({v for ch in one.chains for v in ch.verts}):
+                d = topo.vpos[A] - prim.center
+                d = d - (d @ prim.axis) * prim.axis
+                w = np.cross(prim.axis, d)
+                sa, sb = Pa @ w, Pb @ w
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    t = sa / (sa - sb)
+                X = Pa + t[:, None] * (Pb - Pa)
+                hit = np.flatnonzero((sa * sb < 0.0) & (X @ d > 0.0))
+                if len(hit) != 1 or ((sa * sb == 0.0) & ((Pa + Pb) @ d > 0.0)).any():
+                    continue  # (a vertex there already, or a rim that turns back)
+                q = int(hit[0])
+                k, a, b = sides[q]
+                room = min(float(t[q]), 1.0 - float(t[q])) * float(np.linalg.norm(Pb[q] - Pa[q]))
+                B = a if t[q] < 0.5 else b
+                pair = (A, B) if one is rings[0] else (B, A)
+                clear = self._seam_clearance(loops, sp, *pair, r_eff)
+                if clear < 0.0 or room < 1e-3:
+                    continue
+                key = (-self._seam_overhang(loops, sp, *pair), min(clear, 10.0 * self.max_edge_tol), room)
+                if best is None or key > best[0]:
+                    best = (key, k, X[q] + prim.center)
+        return best is not None and self._split_side(best[1], best[2], R)
+
+    def _split_side(self, k: int, X: np.ndarray, R: Region) -> bool:
+        """the straight edge k of the shape cut in two at X, in the faces on its two sides; R holds them as they are now"""
+        topo = self.topo
+        e = td_Edge(topo.edges[k].Oriented(TopAbs_FORWARD))
+        curve, t0, t1 = edge_curve(e)
+        if curve is None:
+            return False
+        P, Q = edge_endpoints(e)
+        f = float((X - P) @ (Q - P)) / max(float((Q - P) @ (Q - P)), 1e-300)
+        at = curve.Value(t0 + f * (t1 - t0))
+        if not 0.0 < f < 1.0 or float(np.linalg.norm(np.array([at.X(), at.Y(), at.Z()]) - X)) > 1e-6:
+            return False
+        bb = BRep_Builder()
+        V = TopoDS_Vertex()
+        bb.MakeVertex(V, at, max(float(bt_Tolerance(e)), 1e-7))
+        ends = {str(v.Orientation()): v for v in explore(e, TopAbs_VERTEX)}
+        if len(ends) != 2:
+            return False
+        two = []
+        for (a, b), (v0, v1) in (((t0, t0 + f * (t1 - t0)), (ends[str(TopAbs_FORWARD)], V)), ((t0 + f * (t1 - t0), t1), (V, ends[str(TopAbs_REVERSED)]))):
+            h = td_Edge(e.EmptyCopied())
+            bb.Add(h, v0.Oriented(TopAbs_FORWARD))
+            bb.Add(h, v1.Oriented(TopAbs_REVERSED))
+            bb.Range(h, a, b)
+            two.append(h)
+        rs2, gone = BRepTools_ReShape(), sorted(topo.e_faces[k])
+        for i in gone:
+            key = td_Face(topo.faces[i].Oriented(TopAbs_FORWARD))
+            side = next(x for x in explore(key, TopAbs_EDGE) if x.IsSame(e))
+            w = _TopoDS.TopoDS_Wire()
+            bb.MakeWire(w)
+            for h in two if side.Orientation() == TopAbs_FORWARD else two[::-1]:  # (in the turn of the face's wire)
+                bb.Add(w, h)
+            rs = BRepTools_ReShape()
+            rs.Replace(e, w)
+            rs2.Replace(key, rs.Apply(key))
+        new = rs2.Apply(self.shape, TopAbs_FACE)
+        now = {i: td_Face(rs2.Value(topo.faces[i])) for i in gone}
+        if count_sub(new, TopAbs_FACE) != topo.nF or any(count_sub(now[i], TopAbs_EDGE) != count_sub(topo.faces[i], TopAbs_EDGE) + 1 for i in gone):
+            return False
+        R.fobjs = [now.get(topo.face_index(f), f) for f in R.fobjs]
+        self._carry_registry(rs2, new, gone)
+        self.shape = new
+        if not (INCREMENTAL_TOPO and topo.update(new, gone, [now[i] for i in gone])):
+            self.topo = Topo(new)
+        return True
+
     def _make_seam(self, R: Region, sp: SurfParam, loops, new_edges, bump_vertex):
         """
         Region closed 360 degrees: needs a seam edge from vertex A of the
@@ -1762,7 +1941,8 @@ class Engine:
         cands.sort(key=lambda c: c[0])
         r_eff = prim_radius(R.prim)
 
-        ok = [c for c in cands if c[0] * r_eff <= self.max_edge_tol]
+        # (a vertex put on a rim for the seam: that pair, not one with more room and a hundredth of a radian off)
+        ok = [c for c in cands if c[0] * r_eff <= (1e-6 if self._in_line else self.max_edge_tol)]
         def margin(c):
             cl = self._seam_clearance(loops, sp, c[1], c[2], r_eff)
             return (cl >= 0, -self._seam_overhang(loops, sp, c[1], c[2]), cl, -c[0])
@@ -2318,6 +2498,11 @@ class Engine:
         old_f = [self.topo.faces[i] for i in rf] + [self.topo.faces[j] for j in {ch.nb for ch, _, _ in replaced}]
         new_f = [self.registry.FindKey(k) for k in touched] + [fo_in if fo_in is not None else Fo]
         defl = max(0.1 * dev, 1e-5)
+        # ⚠️ NOT A HUNDRED TIMES FINER THAN THE MESH ON THE LARGEST FACES. test14's thread, one face of the CAD in 107,336
+        # triangles sagging up to 0.055, was cut at 2.6e-4: over 50 minutes for this one check. At most about 400,000
+        # triangles, by what the mesh needed for its own sag, and never coarser than what the check allows.
+        if MESH_SAG is not None:
+            defl = max(defl, min(dev, MESH_SAG * len(rf) / 4e5))
         v_new, v_old = tri_flux(new_f, defl), tri_flux(old_f, defl)
         if np.isfinite(v_new) and np.isfinite(v_old):
             a_touch = face_area(Fo) + sum(face_area(self.registry.FindKey(k)) for k in touched)

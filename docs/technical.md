@@ -67,7 +67,8 @@ opens a desktop window (pywebview: a normal Windows window drawn by the system's
 Tauri apps are; three.js comes from a CDN) where you pick a mesh, set the tolerances, run `refit.py` with its log streamed live, and look at
 the result: input mesh, converted STEP and, when there is one, the `<name>_original.step` CAD
 (beside the mesh or in an `_original` folder there), side by side. Faces are coloured by surface type (the triangles still left from the mesh in yellow), the
-B-Rep edges can be coloured by curve type, hovering a face shows its type, radius or angles and
+B-Rep edges can be coloured by curve type, "Triangles" draws on a conversion the triangles of the .stl it was made from,
+hovering a face shows its type, radius or angles and
 area, and the panel compares face and edge counts with the original CAD. The command it runs is
 shown in the page and is exactly what you'd type; the line under it warns when the output file
 already exists and will be overwritten. `--browser` shows the same page in the default browser
@@ -202,7 +203,8 @@ are reported but left in.
   chords ever do (measured on the regions that fit exactly) has the wrong surface - a sphere
   standing over a flat disc - and is rejected, or only the facets that don't belong are left out.
   Some exporters cap the angle between chords rather than their sag, and there a bigger radius sags
-  deeper: the sag per mm of radius is measured too, on the exact regions of the largest radii
+  deeper: the sag per mm of radius is measured too, on the exact regions of the largest radii, one standing
+  alone half again above the others left out
   (`test16`: 10° chords, its r 18 rounds sag 0.07 mm where its fillets sag 0.01; 1,581 → 1,170
   faces), and a region may also sag 1.5 times what the exact regions of a similar radius do, cones
   included (`test17`, from OpenSCAD, whose chords have a fixed length: 3,078 → 2,643 faces). A band swept along a direction checks its fit inside every big planar polygon it takes
@@ -776,7 +778,8 @@ they're off the line of contact, a row of the fillet's facets left with the wall
 through them waved (`test13`: its fillets' rails within 6 µm of the CAD's edges instead of 67).
 Before that, a needle triangle left on a rim - two edges between the same two faces running out to
 a tip and back - is collapsed, so the rim runs through as one chain (`test13`: edges 163 → 139, no
-more kinks at the fillets' corners).
+more kinks at the fillets' corners). One too wide for its two ends to be one point (up to a tenth of its
+length, and lying on both faces) is cut off at its base (`test17`: a thorn 0.36 mm long at four of its slots).
 
 Last come the seams between two faces that agree: two patches of one loft, a round and the wall
 it is tangent to. Both surfaces hold the facets on either side of such a border, so it runs
@@ -830,10 +833,14 @@ and the file passed as faithful. Before writing, every B-spline face is now writ
 pcurves and read back (0.04 s each); those that come back unable to mesh carry their pcurves in
 every file written (`test12`: 1 face, valid, 0.055 mm from the mesh, 12.4 → 16.5 MB). And a
 region whose new face the mesher can't triangulate at all is refused in the engine, instead of
-passing on the global volume. A gap in (u, v) that a vertex's tolerance covers in memory can also
+passing on the global volume. The file declares as its precision 1e-4 of the part's size, 0.01 mm at most, not OpenCascade's default,
+the mean tolerance: the reader closes every wider gap between two pcurves with a degenerate edge, and
+on a part of many small exact faces the mean is 0.001 while the fillets' edges are 0.005 off (area
+that doesn't triangulate: `test12` 171 → 0.6 mm², `test19` 8.5 → 0.08).
+A gap in (u, v) that a vertex's tolerance covers in memory can also
 read back as a pole: on the section of `test18`'s window a 41×36 patch met a circle 7e-3 off it
 whose pcurve ended 0.001 in (u, v) from the next line's - 1.2 µm on the surface, under the 5e-3 the
-file declares as its precision - and the reader closed it with a degenerate edge, a hole of 16 mm²
+file declared as its precision - and the reader closed it with a degenerate edge, a hole of 16 mm²
 with pcurves or without. When the pcurves don't help, the faces to blame have their pcurves' ends
 moved onto one point at each vertex, on a copy (a face left invalid gets its pcurves back), and the
 copy is written if it reads back faithful. The same is done up front for every face, of any type, that
@@ -939,6 +946,11 @@ still happens, but the file with the known faces is kept beside, as `temp/<OUT>_
     3,230 → 4,012 whole faces of 5,087, missed contours 4.7 → 2.0 m, false ones 6.7 → 2.6 m; `test4`
     all of its 51. The files of the other exporters read by `stl_order.py` go through it too, trusting the
     borders found there. It needs numba, and a minute once to compile; without it the contours are as before.
+    Then, on a file in no known order, what it leaves askew: a sliver goes back to the face it was one with (`give_back`)
+    or to the one that leaves no step in the border past it (`drop_steps`), a face stopping short of the corner its two
+    sides run to takes its point (`pointed_ends`), and two pieces that make a copy, or the mirror image, of a whole face
+    elsewhere are one (`merge_copies`). A face with a piece missing takes it back where its copies have it
+    (`complete_copies`). `test17`: 208 → 181 faces, its five slots and their sockets alike.
   - `contours.py --cad` and the viewer's Check: the CAD face of each triangle is the one it lies on, and where the
     file goes through the CAD's faces one after the other the runs settle the tangent borders. Triangles over 0.1 mm off
     the CAD are left out. Ten parts with their CAD: 99.5-100% of the borders' length caught, 0-0.6% false.
@@ -960,7 +972,12 @@ still happens, but the file with the known faces is kept beside, as `temp/<OUT>_
     within 2.5 caps): test9's coarse rim blend, 0.061 mm against a 0.059 cap, chords 0.05; its fine
     faces' wiggly patches (0.07-0.1 mm on chords of 0.002) stay out. A hint facet that a neighbour's
     conversion rebuilt (ReShape) is found again by its vertices (`Engine._refresh_fobjs`: test9's
-    coarse cones, "region's faces no longer present" 9 → 0). test9 with one Phase C (`-a -c -a
+    coarse cones, "region's faces no longer present" 9 → 0), or by the vertices a curve along its border left it
+    (`test17`'s knob, turned away whole for one facet of 442). A free-form face with its border rows on the faces
+    beside is hinted whole, less what a wall 20 times as large has (`test17`'s arches over the slots: borders waving
+    0.19 mm off the mesh's own → straight), and so are the faces one B-spline fused, where a wall but for its last row
+    (`_wall_but_an_end`) or a copy elsewhere tells them: `test17` 129 → 156 of the 181 faces contours reads, circles
+    165 → 189. test9 with one Phase C (`-a -c -a
     0.005`): 1041 → 563 faces, largest tolerance 0.15 mm. The
     coarse rims those faces leave - one 16 mm chord per neighbor, 0.08-0.12 mm off both exact surfaces -
     become arcs at the end (`snap_arcs` takes a single chord whose tolerance is past twice its own: the

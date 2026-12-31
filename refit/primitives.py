@@ -2721,6 +2721,59 @@ def _tri_loops(T: np.ndarray) -> Optional[List[List[int]]]:
     return out
 
 
+def _one_sheet(T: np.ndarray) -> np.ndarray:
+    """
+    The triangles T without the spots where some lie over others: one of each written twice, then none of those that go
+    along one side the same way, nor of the fewer ones on one side of a vertex where the border pinches. T as it was if
+    that takes more than 2% of them, or cuts it in two.
+    ⚠️ AN EXPORTER WRITES SOME TWICE. Two faces of test27 (70 mm2 and 1,200 triangles each) had two spots of four to six
+    triangles laid over one another: no border to go round, so no layout along it, and 32 pieces for two faces of the CAD.
+    """
+    _, first = np.unique(np.sort(T, axis=1), axis=0, return_index=True)
+    left = set(first.tolist())
+    tris = T.tolist()
+    for _ in range(8):
+        sides: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        for i in sorted(left):
+            a, b, c = tris[i]
+            for e in ((a, b), (b, c), (c, a)):
+                sides[e].append(i)
+        off = {i for q in sides.values() if len(q) > 1 for i in q}
+        if not off:
+            starts = [e[0] for e in sides if (e[1], e[0]) not in sides]
+            for v in {v for v in starts if starts.count(v) > 1}:
+                # (the fans round it, side by side)
+                fan, fans = {i for i in left if v in tris[i]}, []
+                while fan:
+                    todo, one = [fan.pop()], set()
+                    while todo:
+                        i = todo.pop()
+                        one.add(i)
+                        near = {k for k in fan if len(set(tris[i]) & set(tris[k])) > 1}
+                        fan -= near
+                        todo += near
+                    fans.append(one)
+                off |= set().union(*sorted(fans, key=lambda f: (len(f), min(f)))[:-1])
+        if not off:
+            break
+        left -= off
+    out = T[sorted(left)]
+    if len(T) - len(out) > max(4, 0.02 * len(T)) or not len(out) or _tri_loops(out) is None:
+        return T
+    # (in one piece still)
+    seen, todo, sides = {0}, [0], defaultdict(list)
+    for i, (a, b, c) in enumerate(out.tolist()):
+        for e in ((a, b), (b, c), (c, a)):
+            sides[frozenset(e)].append(i)
+    while todo:
+        a, b, c = out[todo.pop()].tolist()
+        for e in ((a, b), (b, c), (c, a)):
+            new = [k for k in sides[frozenset(e)] if k not in seen]
+            seen.update(new)
+            todo += new
+    return out if len(seen) == len(out) else T
+
+
 def _turned_share(T: np.ndarray, UV: np.ndarray, big: np.ndarray) -> float:
     """the part of the layout UV that lies the other way up (triangles that aren't slivers: big)"""
     A, B, C = UV[T[big, 0]], UV[T[big, 1]], UV[T[big, 2]]
@@ -2797,6 +2850,91 @@ def _rect_uv(P: np.ndarray, T: np.ndarray, loop: List[int], holes: List[List[int
             warnings.simplefilter("ignore")
             UV[ins] = np.asarray(spsolve(M, b)).reshape(-1, 2)
     return UV[:n0] if np.all(np.isfinite(UV)) else None
+
+
+def _ribbon_uv(P: np.ndarray, T: np.ndarray, loop: List[int]) -> Optional[np.ndarray]:
+    """
+    A long narrow disc laid straight, whatever way it bends: along it the heat that flows from one end to the other (at
+    the pace of the length on the face), across it from one long side to the other, neither held on the other two sides.
+    None for a face that is no ribbon.
+    ⚠️ A STRIP 1 MM WIDE ROUND THREE SIDES OF A PART (test27, 70 mm2 and 100 mm long; test24 has it too) is a hook on any
+    flat layout, and the grid over the hook's box had no poles to spare for its bends: 15 to 23 pieces of plane, cylinder
+    and spline for one face of the CAD. The four sharpest corners of its border are not its ends either.
+    """
+    import itertools
+
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import splu
+
+    L, n = np.array(loop), len(P)
+    m = len(L)
+    e = P[T[:, [1, 2, 0]]] - P[T]
+    a2 = np.linalg.norm(np.cross(e[:, 0], -e[:, 2]), axis=1)
+    d = np.linalg.norm(P[np.roll(L, -1)] - P[L], axis=1)
+    per, area = float(d.sum()), 0.5 * float(a2.sum())
+    if m < 6 or per * per < 60.0 * area:
+        return None
+    # its ends: of the sharpest corners the four that leave two long sides the most alike and two short ones
+    ang = np.zeros(n)
+    for k in range(3):
+        a, b = e[:, k], -e[:, (k + 2) % 3]
+        np.add.at(ang, T[:, k], np.arctan2(a2, np.einsum("ij,ij->i", a, b)))
+    s = np.r_[0.0, np.cumsum(d)][:-1]
+    wide = 2.0 * area / per
+    top = sorted(np.argsort(ang[L], kind="stable")[:12].tolist())
+    best = None
+    for c in itertools.combinations(top, 4):
+        D = [float((s[c[(i + 1) % 4]] - s[c[i]]) % per) for i in range(4)]
+        for q in (0, 1):
+            long_, short = (D[q], D[q + 2]), (D[1 - q], D[3 - q])
+            if max(short) <= 4.0 * wide and min(long_) > 2.0 * max(short):
+                f = abs(long_[0] - long_[1]) + sum(short) + 0.5 * wide * float(ang[L[list(c)]].sum())
+                if best is None or f < best[0]:
+                    best = (f, c if q == 0 else (c[1], c[2], c[3], c[0]))
+    if best is None:
+        return None
+    c = best[1]
+    side = [L[np.arange(c[i], c[i] + (c[(i + 1) % 4] - c[i]) % m + 1) % m] for i in range(4)]
+    # (the cotangents, whole: cut off at 50 a straight stretch in triangles 5 mm by 0.1 was no longer straight)
+    I, J, V = [], [], []
+    for k in range(3):
+        i, j = T[:, (k + 1) % 3], T[:, (k + 2) % 3]
+        w = 0.5 * np.einsum("ij,ij->i", e[:, k], -e[:, (k + 2) % 3]) / np.maximum(a2, 1e-12 * float(a2.max()))
+        I += [i, j, i, j]
+        J += [j, i, i, j]
+        V += [-w, -w, w, w]
+    K = coo_matrix((np.concatenate(V), (np.concatenate(I), np.concatenate(J))), shape=(n, n)).tocsr()
+
+    def flow(lo, hi):
+        x = np.zeros(n)
+        x[hi] = 1.0
+        ins = np.setdiff1d(np.arange(n), np.r_[lo, hi])
+        if len(ins):
+            x[ins] = splu(K[ins][:, ins].tocsc()).solve(-(K[ins] @ x))
+        return x
+
+    try:
+        u, v = flow(side[3], side[1]), flow(side[0], side[2])
+    except Exception:
+        return None
+    if not (np.all(np.isfinite(u)) and np.all(np.isfinite(v))):
+        return None
+    # u at the pace of the length: how fast it goes on each triangle, by where it is
+    h = e[:, [1, 2, 0]]
+    N = np.cross(e[:, 0], -e[:, 2]) / np.maximum(a2, 1e-300)[:, None]
+    g = np.linalg.norm(sum(u[T[:, k]][:, None] * np.cross(N, h[:, k]) for k in range(3)), axis=1) / np.maximum(a2, 1e-300)
+    ok = a2 > 1e-9 * float(a2.max())
+    nb = min(200, max(8, m // 4))
+    b = np.clip((u[T].mean(axis=1) * nb).astype(int), 0, nb - 1)
+    A_, G = np.bincount(b[ok], a2[ok], minlength=nb), np.bincount(b[ok], (a2 * g)[ok], minlength=nb)
+    pace = np.interp(np.arange(nb), np.flatnonzero(A_ > 0), (A_ / np.maximum(G, 1e-300))[A_ > 0])
+    # and slower where the border's vertices crowd, as they do in its bends: even knots are closer there (the root of how
+    # many a millimetre, evened out over a few steps: with no more than the length test27's needed twice the poles)
+    many = np.maximum(np.histogram(u[L], np.linspace(0.0, 1.0, nb + 1))[0] / np.maximum(pace, 1e-300), 0.1 * m / float(pace.sum()))
+    w = np.exp(-0.125 * np.arange(-8.0, 9.0) ** 2)
+    pace = pace * np.exp(0.5 * np.convolve(np.pad(np.log(many), 8, mode="edge"), w / w.sum(), "valid"))
+    x = np.r_[0.0, np.cumsum(pace)] * 0.5 * per / float(pace.sum())
+    return np.c_[np.interp(u, np.linspace(0.0, 1.0, nb + 1), x), v * wide]
 
 
 def _screw_uv(P: np.ndarray, T: np.ndarray, FN: np.ndarray, A: np.ndarray, drift: bool = False) -> Optional[np.ndarray]:
@@ -2891,7 +3029,7 @@ def fit_sheet(P: np.ndarray, T: np.ndarray, tol: float, check: np.ndarray, check
     inner points (check) within check_tol, no more than 0.2% of the area facing off by 60 degrees or more. The sparsest
     grid of the first layout that holds; None if none does. rim: points of its border's curves between the vertices
     (_rim_points: the two ends, how far along, the point), held as these are.
-    fine: only the layouts along a screw, on grids up to SCREW_SHEET_POLES - for a thread the usual ones don't hold.
+    fine: only the layouts along a screw or a ribbon, on grids up to SCREW_SHEET_POLES - for a thread the usual ones don't hold.
     """
     n = len(P)
     ea, eb, et, eX = rim[:4] if rim is not None else (np.zeros(0, int), np.zeros(0, int), np.zeros(0), np.zeros((0, 3)))
@@ -2912,18 +3050,21 @@ def fit_sheet(P: np.ndarray, T: np.ndarray, tol: float, check: np.ndarray, check
         e1 /= np.linalg.norm(e1)
         lay.append(lambda: np.c_[(P - P.mean(axis=0)) @ e1, (P - P.mean(axis=0)) @ np.cross(n0, e1)])
     lay.append(lambda: lscm_uv(P, T))
-    loops = _tri_loops(T)
+    loops, ribbon = _tri_loops(T), lambda: None
     if loops:
         per = [float(np.linalg.norm(P[np.roll(l, -1)] - P[l], axis=1).sum()) for l in loops]
         j = int(np.argmax(per))
         if all(x < 0.6 * per[j] for i, x in enumerate(per) if i != j):  # (a ring's two rims are as long: it goes round)
             lay.append(lambda: _rect_uv(P, T, loops[j], [l for i, l in enumerate(loops) if i != j]))
+        if all(x < 0.05 * per[j] for i, x in enumerate(per) if i != j):  # (a pinhole or two are nothing to it)
+            ribbon = lambda: _ribbon_uv(P, T, loops[j])
+            lay.append(ribbon)
     # (⚠️ a fillet 1 mm wide along a spiral, 21 mm of radius down to 19 in a turn: the way along its profile followed the
     # radius and folded 4% of it over, no other layout held 130 mm of it, and test21's one face came out in 69)
     lay.append(lambda: _screw_uv(P, T, FN, A, drift=True))
     Q = P[T].mean(axis=1)
     pole_cap = SCREW_SHEET_POLES if fine else SHEET_POLES
-    for fn in (lay[0], lay[-1]) if fine else lay:
+    for fn in (lay[0], lay[-1], ribbon) if fine else lay:
         UV = fn()
         if UV is None or float(np.ptp(UV, axis=0).min()) <= 1e-9 or _turned_share(T, UV, big) > 0.02:
             continue
@@ -2936,6 +3077,8 @@ def fit_sheet(P: np.ndarray, T: np.ndarray, tol: float, check: np.ndarray, check
             elu, elv = np.median(np.abs(dE), axis=0)
             thin = max(elu, elv) > 3.0 * max(min(elu, elv), 1e-12)
             elu, elv = (max(elu, 0.02 * el), max(elv, 0.02 * el)) if thin else (el, el)
+            if fn is ribbon:  # (its few rows are anywhere across it)
+                thin, elv = True, max(elv, 0.25 * ev)
             nu, nv = max(4, int(round(eu / (k * elu))) + _BS_DEG), max(4, int(round(ev / (k * elv))) + _BS_DEG)
             if nu * nv > pole_cap:
                 break
@@ -2964,9 +3107,10 @@ def fit_sheet(P: np.ndarray, T: np.ndarray, tol: float, check: np.ndarray, check
                 except Exception:
                     S = None
                     break
-                if fine and off > tol:
+                if (fine or fn is ribbon) and off > tol:
                     # On a multi-turn helix the projection can select a different
-                    # turn even though the supplied UV already fits the vertices.
+                    # turn even though the supplied UV already fits the vertices,
+                    # and at a ribbon's bends five rim points of 855 went astray.
                     # Keep that valid layout instead of rejecting a good sheet.
                     direct = float(np.linalg.norm(S.point(UV[:, 0], UV[:, 1]) - PX, axis=1).max())
                     if direct <= tol and _turned_share(T, UV, big) <= 2e-3:

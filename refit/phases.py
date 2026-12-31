@@ -988,6 +988,47 @@ def _chain_pieces(V: np.ndarray, cat, seq, exact, tol: float, max_turn_deg: floa
     return out
 
 
+SPIKE_WIDTH = 0.1  # collapse_spikes(): a needle cut off at its base, this much of its length wide at most
+
+
+def _needle_base(es, A, C, faces, mid, gap):
+    """the edge from A to C across a needle's base (collapse_spikes), its curve on both faces between where theirs end;
+    None where mid, the needle's middle, is off either's surface by over a quarter of the width"""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve2d
+    from OCP.Geom2d import Geom2d_BSplineCurve
+    from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
+
+    if faces[0].IsSame(faces[1]):
+        return None
+    E = BRepBuilderAPI_MakeEdge(td_Vertex(A.Oriented(TopAbs_FORWARD)), td_Vertex(C.Oriented(TopAbs_FORWARD))).Edge()
+    bb, tol = BRep_Builder(), 1e-7
+    for f in faces:
+        f = td_Face(f.Oriented(TopAbs_FORWARD))
+        srf = bt_Surface(f)
+        pr = GeomAPI_ProjectPointOnSurf(gp_Pnt(*map(float, mid)), srf)
+        if not pr.NbPoints() or pr.LowerDistance() > 0.25 * gap:
+            return None
+        if BRepAdaptor_Surface(f).GetType() == GeomAbs_Plane:
+            continue
+        q, t, n = TColgp_Array1OfPnt2d(1, 2), TColStd_Array1OfReal(1, 2), TColStd_Array1OfInteger(1, 2)
+        for i, (e, v) in enumerate(zip(es, (A, C)), 1):
+            c = BRepAdaptor_Curve2d(e, f)
+            q.SetValue(i, c.Value(c.FirstParameter() if te_FirstVertex(e).IsSame(v) else c.LastParameter()))
+        t.SetValue(1, 0.0)
+        t.SetValue(2, gap)
+        n.SetValue(1, 2)
+        n.SetValue(2, 2)
+        c2 = Geom2d_BSplineCurve(q, t, n, 1)
+        x = c2.Value(0.5 * gap)
+        x = srf.Value(x.X(), x.Y())
+        tol = max(tol, 1.05 * float(np.linalg.norm(np.array([x.X(), x.Y(), x.Z()]) - 0.5 * (vpos(A) + vpos(C)))))
+        bb.UpdateEdge(E, c2, f, tol)
+    bb.UpdateEdge(E, tol)
+    for v in (A, C):
+        set_tolerance(v, max(float(bt_Tolerance(v)), tol))
+    return E if tol <= gap else None
+
+
 def collapse_spikes(shape):
     """
     ⚠️ A NEEDLE LEFT ON A FACE'S RIM. Where a rolling-ball fillet ends on a
@@ -1002,6 +1043,11 @@ def collapse_spikes(shape):
     mm2. Kept only if the part stays as valid, as closed and of the same
     volume (all the needles at once, else one by one). Returns (shape,
     needles removed).
+    ⚠️ ...OR CUT OFF AT ITS BASE. test17's four slots: the blend's needle, 0.36
+    mm long and 0.026 wide, is flush with a row of the strip beside it, and
+    Phase A made the two one facet - the strip came with a thorn into the
+    blend. Too wide for A and C to be one point: an edge from A to C takes
+    the two's place, where the needle lies on both faces' surfaces.
     """
     vm = TopTools_IndexedDataMapOfShapeListOfShape()
     te_MapAncestors(shape, TopAbs_VERTEX, TopAbs_EDGE, vm)
@@ -1030,15 +1076,19 @@ def collapse_spikes(shape):
             continue
         pa, pb, pc = vpos(A), vpos(B), vpos(C)
         gap = float(np.linalg.norm(pa - pc))
+        short = min(float(np.linalg.norm(pb - pa)), float(np.linalg.norm(pb - pc)))
+        base = None
         # (a needle: within its ends' tolerance, and a hundred times longer
         # than wide - test13's are 0.5% of their length; a 1.4% wedge between
         # a plane and a cylinder of test12, merged, left three faces of the
         # file invalid)
-        if gap > max(float(bt_Tolerance(A)), float(bt_Tolerance(C))) or gap > 0.01 * min(float(np.linalg.norm(pb - pa)), float(np.linalg.norm(pb - pc))):
-            continue
+        if gap > max(float(bt_Tolerance(A)), float(bt_Tolerance(C))) or gap > 0.01 * short:
+            base = _needle_base(es, A, C, fa, (pa + pb + pc) / 3.0, gap) if gap <= SPIKE_WIDTH * short else None
+            if base is None:
+                continue
         for v in (A, B, C):
             used.Add(v)
-        found.append((es, A, C, gap))
+        found.append((es, A, C, gap, base))
     if not found:
         return shape, 0
     nbad = lambda sh: sum(1 for f in explore(sh, TopAbs_FACE) if check_detail(td_Face(f)))
@@ -1047,7 +1097,11 @@ def collapse_spikes(shape):
         b0, f0, v0 = nbad(base), count_free_edges(base), shape_volume(base)
         rs = BRepTools_ReShape()
         saved = []
-        for es, A, C, gap in items:
+        for es, A, C, gap, cut in items:
+            if cut is not None:
+                rs.Remove(td_Edge(es[1].Oriented(TopAbs_FORWARD)))
+                rs.Replace(td_Edge(es[0].Oriented(TopAbs_FORWARD)), cut if te_FirstVertex(es[0]).IsSame(A) else td_Edge(cut.Reversed()))
+                continue
             for e in es:
                 rs.Remove(td_Edge(e.Oriented(TopAbs_FORWARD)))
             saved.append((C, float(bt_Tolerance(C))))
@@ -2252,7 +2306,11 @@ def _measure_mesh_turn(regions: List[Region], tol_fit: float, err: float = 0.0):
     # that measure the turn best, and k fell from 0.0038 to 0.0027)
     q = [(r, x) for r, x, c in s if not c]
     r_max = max(r for r, _ in q) if q else max(r for r, _, _ in s)
-    big = [(r, x) for r, x in q if r >= 0.5 * r_max]
-    k = max(x / r for r, x in big) if len(big) >= 2 else None
+    # (and an outlier stands alone, as in _measure_mesh_sag: one 12-facet torus r 3 of test22 sagged half again what its
+    # r 5 cylinders do for their radius, and a chamfer cone's facets passed for the chords of a sphere, 0.22 mm off)
+    big = sorted((x / r for r, x in q if r >= 0.5 * r_max), reverse=True)
+    while len(big) >= 2 and big[0] > 1.5 * big[1]:
+        big.pop(0)
+    k = big[0] if len(big) >= 2 else None
     return k, r_max, [(r, x) for r, x, _ in s]
 

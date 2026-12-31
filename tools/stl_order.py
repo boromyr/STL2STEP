@@ -1027,9 +1027,9 @@ def _along_normal(kind, x, p, N):
 
 
 @_jit()
-def _refine(kind, x, P, eps, robust, iters):
-    """Levenberg-Marquardt"""
-    m = len(x)
+def _refine(kind, x, P, eps, robust, iters, free=8):
+    """Levenberg-Marquardt; free: only the first so many of x move (7: a cylinder stays one)"""
+    m = min(len(x), free)
     n = len(P)
     r = np.empty(n)
     r1 = np.empty(n)
@@ -1066,7 +1066,8 @@ def _refine(kind, x, P, eps, robust, iters):
             B = A.copy()
             for j in range(m):
                 B[j, j] += lam * (A[j, j] + 1e-6)
-            y = x - _solve(B, g.copy())
+            y = x.copy()
+            y[:m] -= _solve(B, g.copy())
             _distances(kind, y, P, r1)
             f1 = (w * r1 * r1).sum()
             if f1 < f:
@@ -1429,6 +1430,83 @@ def _shallow(V, inner, Q, N, ok, span, eps0, K, X, frame):
 
 
 @_jit()
+def _deep(V, inner, Q, N, ok, span, W, eps0, K, X, frame):
+    """
+    a cylinder, a cone or a torus looked for once more, from every direction there is to try and until it moves no more.
+    A valley long and flat stops _refine after a few steps: a cylinder r 42 seen for 8 degrees with its 22 vertices on it
+    to the micron, tori R 30 r 13, a cylinder r 9.2 with 603 vertices of 608 (test24, 26, 27), all taken for free-form.
+    """
+    n = len(V)
+    A = (V - frame[:3]) / frame[3]
+    eps = eps0 / frame[3]
+    near = max(min(NEAR / frame[3], 4e-3), 4 * eps)
+    P = A
+    if n > CAP:
+        P = np.empty((CAP, 3))
+        for i in range(CAP):
+            P[i] = A[(i * (n - 1)) // (CAP - 1)]
+    Q1 = (Q - frame[:3]) / frame[3]
+    M = np.zeros((3, 3))
+    C = np.zeros((3, 3))
+    nm = np.zeros(3)
+    w = W * ok
+    sw = w.sum()
+    if sw <= 0:
+        return
+    for i in range(len(P)):
+        for j in range(3):
+            for k in range(3):
+                M[j, k] += P[i, j] * P[i, k]
+    for i in range(len(N)):
+        nm += N[i] * w[i] / sw
+    for i in range(len(N)):
+        for j in range(3):
+            for k in range(3):
+                C[j, k] += (N[i, j] - nm[j]) * (N[i, k] - nm[k]) * w[i] / sw
+    _, U1 = _eigen3(C)
+    _, U2 = _eigen3(M)
+    RA, RP = _revolution_axes(Q1, N, w)
+    k9 = np.empty(8)
+    for kind in (1, 3):
+        if kind == 3 and (n <= 9 or K[1, 8] == 1 and K[1, 0] + K[1, 1] + K[1, 4] == 0):
+            break
+        for d in range(8 if kind == 3 else 6):
+            x = np.zeros(8)
+            if d < 6:
+                _about_axis(kind, (U1[:, d] if d < 3 else U2[:, d - 3]).copy(), P, x)
+            else:
+                _profile_circle(RA[d - 6], RP[d - 6], P, 1e-10, x)
+            f = 1e300
+            for it in range(25):
+                x, q = _refine(kind, x, P, eps, it % 4 == 3, 40)
+                g = np.minimum(np.abs(q), 10 * eps).sum()
+                if g <= .5 * eps * len(P) or (it > 4 and g > .999 * f and it % 4 != 3):
+                    break
+                f = min(f, g)
+            _judge(kind, x, A, inner, Q1, N, ok, span / frame[3], eps, near, k9)
+            if np.isfinite(k9).all() and (K[kind, 8] == 0 or k9[5] + k9[4] < K[kind, 5] + K[kind, 4]):
+                K[kind, :8] = k9
+                K[kind, 8] = 1
+                X[kind] = x
+            if K[kind, 0] + K[kind, 1] + K[kind, 4] == 0:
+                break
+            if kind == 1:
+                # (as a cylinder: a shallow arc's cone wanders off, its slope for its radius)
+                x[7] = 0.0
+                f = 1e300
+                for it in range(25):
+                    x, q = _refine(1, x, P, eps, it % 4 == 3, 40, 7)
+                    g = np.minimum(np.abs(q), 10 * eps).sum()
+                    if g <= .5 * eps * len(P) or (it > 4 and g > .999 * f and it % 4 != 3):
+                        break
+                    f = min(f, g)
+                _judge(1, x, A, inner, Q1, N, ok, span / frame[3], eps, near, k9)
+                if np.isfinite(k9).all() and k9[5] + k9[4] <= K[1, 5] + K[1, 4] + 1:
+                    K[1, :8] = k9
+                    X[1] = x
+
+
+@_jit()
 def _best_kind(K):
     """the kind that says the most with the least; between equals the one the facets lie closest to"""
     J = np.full(4, 1e300)
@@ -1677,6 +1755,49 @@ def explain(o, S, E):
     return _explain(np.asarray(S, np.int64), np.asarray(E, np.int64), o.tri, o.nbr, o.u, o.N, o.area, o.ok, o.longest, o.first, o.last, o.count, o.eps)
 
 
+@_jit()
+def _which(K, X, n, m, inside, across, sc):
+    """the simplest kind that all n vertices are on; else the simplest within an edge's tolerance of all of them: most of
+    them on it, or off it by a hundredth of what they are off a plane, or all by a thousandth (of 5,036 CAD faces' types,
+    98% of the analytic ones by area; of the free-form ones 5% taken for one). -1 for none. m: its triangles, inside: its
+    vertices off the border, across: its facets that don't run along the one direction"""
+    for q in range(8):
+        j = q % 4
+        on = n - K[j, 0] - K[j, 1]
+        # (a strip along one direction is no sphere; a torus whose tube is past its axis no CAD kernel takes)
+        if K[j, 8] == 0 or n <= DOF[j] or (j > 1 and (n <= 6 or across == 0)) or (j == 3 and X[j, 6] <= 0):
+            continue
+        if q < 4:
+            # (two rims are on a sphere, and on a torus, whatever goes through them: only a vertex inside proves one)
+            if on == n and K[j, 4] == 0 and (j < 2 or inside > 0):
+                return j
+        else:
+            far = K[j, 3] * sc
+            if (far <= NEAR and K[j, 4] <= .05 * m
+                    and ((on >= DOF[j] + 2 and on >= .6 * n) or (on >= .2 * n and far <= (1e-3 if j == 0 else .01 * K[0, 3] * sc))
+                         or (n >= DOF[j] + 4 and (j == 1 or (j > 1 and inside > 0)) and far <= .001 * K[0, 3] * sc))):
+                return j
+    return -1
+
+
+@_jit()
+def _nearly(K, X, n, m, inside, sc):
+    """after _deep, the simplest kind the face is all but on: every vertex, with some facets of more than 40 degrees; or
+    seven in ten to the float, the others on an edge the CAD approximated; or all within a four-hundredth of what they are
+    off a plane (of the faces nothing else explained in eight parts with their CAD, 24 analytic ones, 1,930 mm2, and 84
+    of 3,858 free-form ones, 1% of their area, the largest a micron off its cylinder). -1 for none"""
+    for j in range(1, 4):
+        off = K[j, 0] + K[j, 1]
+        if K[j, 8] == 0 or (j == 3 and X[j, 6] <= 0) or (j > 1 and inside == 0) or n < DOF[j] + 2:
+            continue
+        far = K[j, 3] * sc
+        few = K[j, 4] <= .15 * m
+        if ((off == 0 and K[j, 4] <= .25 * m) or (few and off <= .3 * n and n - off >= DOF[j] + 4 and far <= 2 * NEAR)
+                or (few and n >= DOF[j] + 4 and far <= min(2 * NEAR, .0025 * K[0, 3] * sc))):
+            return j
+    return -1
+
+
 @_jit(parallel=True)
 def _face_surfaces(S, E, tri, u, N, W, ok, span, first, last, eps0):
     """each run's surface: 0 kind (-1 none it lies on), 1-8 its parameters in the file's coordinates - the plane's normal
@@ -1716,28 +1837,13 @@ def _face_surfaces(S, E, tri, u, N, W, ok, span, first, last, eps0):
             if ok[t]:
                 f[14] += abs(N[t, 0] * U[0, 0] + N[t, 1] * U[1, 0] + N[t, 2] * U[2, 0]) > 4e-3
         f[15] = np.sqrt(max(w[1], 0) / max(w[2], 1e-300))
-        # the simplest kind they are all on; else the simplest within an edge's tolerance of all of them: most of them on
-        # it, or off it by a hundredth of what they are off a plane, or all by a thousandth (of 5,036 CAD faces' types, 98%
-        # of the analytic ones by area; of the free-form ones 5% taken for one)
-        k = -1
         f[9] = inner.sum()
-        for q in range(8):
-            j = q % 4
-            on = n - K[j, 0] - K[j, 1]
-            # (a strip along one direction is no sphere; a torus whose tube is past its axis no CAD kernel takes)
-            if K[j, 8] == 0 or n <= DOF[j] or (j > 1 and (n <= 6 or f[14] == 0)) or (j == 3 and X[j, 6] <= 0):
-                continue
-            if q < 4:
-                # (two rims are on a sphere, and on a torus, whatever goes through them: only a vertex inside proves one)
-                fits = on == n and K[j, 4] == 0 and (j < 2 or f[9] > 0)
-            else:
-                far = K[j, 3] * sc
-                fits = (far <= NEAR and K[j, 4] <= .05 * (e - s)
-                        and ((on >= DOF[j] + 2 and on >= .6 * n) or (on >= .2 * n and far <= (1e-3 if j == 0 else .01 * K[0, 3] * sc))
-                             or (n >= DOF[j] + 4 and (j == 1 or (j > 1 and f[9] > 0)) and far <= .001 * K[0, 3] * sc)))
-            if fits:
-                k = j
-                break
+        k = _which(K, X, n, e - s, f[9], f[14], sc)
+        if k < 0 and n >= 8:
+            _deep(V, inner, _centroids(tri, u, s, e), N[s:e], ok[s:e], span[s:e], W[s:e], eps0, K, X, fr)
+            k = _which(K, X, n, e - s, f[9], f[14], sc)
+            if k < 0:
+                k = _nearly(K, X, n, e - s, f[9], sc)
         f[0] = k
         f[9] = n
         if k < 0:
@@ -2018,6 +2124,31 @@ def _joined(o, B):
     return np.array(out)
 
 
+def _round_whole(o, B, w, least=-2.2):
+    """a cut between two runs on one round surface goes where one face scores nearly as well as two (weights w): the
+    vertices of a rim the CAD approximated are off it, and half a bore was a face for a tenth of a point (test24, 339
+    mm2). Of the pairs like that in ten parts with their CAD seven cuts of the eight above `least` were wrong, and none of
+    the hundred below but one"""
+    B = np.r_[B, o.n]
+    while len(B) > 2:
+        S, E, m = B[:-2], B[2:], B[1:-1]
+        i = np.flatnonzero((E - S < 3000) & (_pieces(S.copy(), E.copy(), o.p, o.q, o.ptr) == 1))
+        if not len(i):
+            break
+        R, R1, R2 = (explain(o, x[i], y[i]) for x, y in ((S, E), (S, m), (m, E)))
+        k = (R[:, 3] > 0) & (R[:, 4] + R[:, 5] <= .75 * R[:, 0]) & (R[:, 6] + R[:, 8] == 0) & (np.minimum(R1[:, 0], R2[:, 0]) >= 6)
+        i, R, R1, R2 = i[k], R[k], R1[k], R2[k]
+        if not len(i):
+            break
+        one, a, b = (sp.hstack([columns(o, x[i], y[i]), surface_columns(q)]).tocsr() @ w for x, y, q in ((S, E, R), (S, m, R1), (m, E, R2)))
+        gain = one - a - b
+        j = int(np.argmax(gain))
+        if gain[j] <= least:
+            break
+        B = np.delete(B, i[j] + 1)
+    return B[:-1]
+
+
 def _gathered(o, B, we, small=60):
     """the triangles in an order where each small run comes next to the one it goes on into: runs joined two by two, the
     smoothest border first (edges we), one of the two small; those that never meet a small one stay as they were"""
@@ -2148,8 +2279,7 @@ def faces_and_way(tris, weights=None, eps=0.0):
         if ev[0, 1] + ev[0, 3] + ev[0, 9] + ev[0, 10] <= MAX_BROKEN * o.n and ev[0, 13] <= MAX_LOOSE * o.n:
             if o.way == 3:
                 return _put_together(tris, eps, B, scan, full, .4), o.way
-            if o.way:
-                B = _joined(o, B)
+            B = _joined(o, B) if o.way else _round_whole(o, B, full)
             lab = np.zeros(o.n, int)
             lab[B[1:]] = 1
             return np.cumsum(lab), o.way

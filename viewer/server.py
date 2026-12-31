@@ -332,6 +332,10 @@ def step_payload(path):
             seg_l.append(seg.astype(np.float32))
             ns += len(pts) - 1
 
+    # (as drawn: a round flange has one vertex on its rim, test17's 100 mm read as 67)
+    drawn = [x for x in pos_l if len(x)]
+    if drawn:
+        lo, hi = np.min([x.min(0) for x in drawn], axis=0), np.max([x.max(0) for x in drawn], axis=0)
     stypes = {}
     for f in faces:
         k = "facet" if f["facet"] else f["type"]
@@ -995,12 +999,15 @@ JOBS = {}
 
 def source_mesh(step_path):
     """The mesh a STEP was converted from: <name>.stl beside it (any case of
-    the extension; <name>_refit / _phaseA.step count as <name>), None for a
-    <name>_original.step - the CAD, not a conversion."""
+    the extension; <name>_refit / _phaseA / _pass1 / _known.step count as <name>,
+    and temp/ as the folder it is in), None for a <name>_original.step - the CAD,
+    not a conversion."""
     d, b = os.path.split(os.path.splitext(step_path)[0])
     if b.endswith("_original"):
         return None
-    for suf in ("_refit", "_phaseA"):
+    if os.path.basename(d).lower() == "temp":
+        d = os.path.dirname(d)
+    for suf in ("_refit", "_phaseA", "_pass1", "_known"):
         if b.endswith(suf):
             b = b[: -len(suf)]
     try:

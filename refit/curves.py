@@ -986,6 +986,29 @@ def arc_deviation(cv: _Curve, P: np.ndarray, dens: int = 6) -> float:
     return worst
 
 
+def cusped(cv: _Curve, P: np.ndarray, n: int = 400) -> bool:
+    """
+    Whether the arc of cv along the vertices P turns sharply somewhere, where their polyline doesn't.
+
+    ⚠️ TWO TANGENT SURFACES MEET ALONG A CURVE WITH SPIKES. Where a blend is tangent to the wall it runs into, the
+    fitted patch crosses it back and forth and GeomAPI_IntSS follows: on test17 the border at the tip of a slot came out
+    with a spike of 0.32 mm and a turn of 42 degrees, well within a yardstick made of the facets' length.
+    """
+    def turn(Q):
+        d = np.diff(Q, axis=0)
+        L = np.linalg.norm(d, axis=1)
+        d = d[L > 1e-9] / L[L > 1e-9][:, None]
+        return float(np.degrees(np.arccos(np.clip(np.einsum("ij,ij->i", d[1:], d[:-1]), -1.0, 1.0)).max())) if len(d) > 1 else 0.0
+    try:
+        t = np.asarray(cv.param(P), dtype=float)
+        if cv.period:
+            t = np.unwrap(t)
+        S_ = cv.point(np.linspace(t[0], t[-1], n))
+    except Exception:
+        return False  # (arc_deviation judges it)
+    return turn(S_) > max(20.0, turn(P))
+
+
 def choose_curve(cands: List[_Curve], P: np.ndarray, tol: float, scale: float = 0.0, arc_tol: Optional[float] = None) -> Optional[_Curve]:
     """
     tol     : max deviation of the VERTICES from the curve.

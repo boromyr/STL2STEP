@@ -145,6 +145,7 @@ ISLAND_SHARE = 0.9              # ... that goes to the face holding this share o
 CRUMB_ANALYTIC = 0.34          # ... unless more than this share of its sides borders an analytic face
 COPY_AREA, COPY_SPREAD = 0.02, 0.03  # merge_copies(): two free-form faces as large as one elsewhere, as spread (inertia)
 COPY_TOL, COPY_IN = 1e-2, 0.95  # ... and moved onto it, this share of either's vertices within this of the other's triangles
+COPY_SMALL = 0.25               # ... by mirror images too, a face on a surface of its own this much of the union at most
 UNION_TOL, UNION_IN = 2e-2, 0.9  # spline_unions(): a face is the moved union's if this share of its area lies this close (mm)
 CRUMB_OWN = 4                   # ... nor if it fits a plane, cylinder or cone itself, of this many triangles
 CRUMB_SAME, CRUMB_SIZE = 1.1, 1.5  # ... unless it turns from the free-form face by this x the face's own turns beside it,
@@ -179,13 +180,29 @@ EXTRUDE_ANG, EXTRUDE_SHARE, EXTRUDE_AXIS, CARVE_MAX, CARVE_TRIS, CARVE_FACE, CAR
                                 #   most, each fitting its own surface swept along the same direction (degrees), but for
                                 #   one free-form part of at most CARVE_FREE of the area
 WALL_IN = 0.9                   # whole_walls(): the share of a new face's area that lies in the older one
+BACK_TRIS, BACK_SHARE, BACK_BEND = 2, 0.7, 3.0  # give_back(): the sliver's triangles; the share of the two faces one
+BACK_FRAC, BACK_THIN, BACK_HUG = 0.05, 0.2, 0.35  # ... before; its bend (degrees), area, width and border with the other
+STEP_TRIS, STEP_THIN, STEP_FRAC = 4, 0.05, 0.02  # drop_steps(): the sliver's triangles, width and area ...
+STEP_BEND, STEP_RUN = 8.0, 20.0  # ... its bend with the face it goes to, the other's border's turn past it (degrees)
+POINT_CAP, POINT_RUN, POINT_TIP = 30.0, 20.0, 60.0  # pointed_ends(): the turn into the border a face ends at, its sides'
+POINT_EDGES, POINT_TRIS, POINT_FRAC = 4, 8, 0.2  # ... own past it, the point's angle (degrees); its edges, triangles, area
+WALL_END, WALL_OFF = 0.06, 0.015  # _wall_but_an_end(): the area left out at most, how far off what holds the rest (mm)
 HINT_COVER = 0.95               # hints(): a conversion's face holding this share of ours leaves it alone
+HINT_BITE, BITE_LEFT = 0.8, 0.985  # ... a free-form face one B-spline of the conversion's own holds between these shares of ...
+BITE_FACE, BITE_TRIS = 50, 3    # ... the face's triangles at least, and those it lost at its border to the faces beside
+BITE_HOST = 20.0                # ... but not to one this many times as large, that keeps them
 ROUND_REDUNDANT = 0.75          # ... a same-kind round already covering this much needs no whole-round hint
 HINT_FRAG, HINT_LOOSE = 15, 0.03  # ... a free-form / torus / sphere face only if cut into this many (mm: torus, sphere)
 HINT_TRIS = 6
 HINT_AXIAL = 3.0                # ... a cylinder or cone within this x FIT_TOL before a torus or sphere within HINT_LOOSE
 HINT_EXACT = 1e-3               # ... less the conversion's cylinders, cones, tori its facets' vertices lie on within this (mm)
 HINT_SPLINE = 1e-5              # ... a face in a B-spline of the conversion: a cylinder or cone its 7+ vertices lie on within this (mm)
+HINT_ROUND, HINT_TURN = 1e-4, 45.0  # ... or that B-spline itself: a cylinder or cone within this (mm) but for its ends, turning this many degrees
+ROUND_END, ROUND_OFF = 0.15, 0.02  # ... its ends: the area at most, how far off it (mm)
+NECK, NECK_HUG = 0.1, 0.4       # strip_ends(): an end's border with its own face at most, with the cylinder's strip at least (shares)
+NECK_BEND = 5.0                 # ... or whatever its border, bent this many times as much towards its own face as towards the strip
+NECK_HOST = 50.0                # ... a strip this many times as large at most: not the wall it ends on
+HINT_PART = 0.25                # ... those less than this share of a face with copies are its own triangles, not a piece
 HINT_DEV = 2.0                  # refit's "max_dev": edge tolerance ceilings the hint's surface may stand off vertices and facets
 
 
@@ -906,12 +923,16 @@ def _inertia(m, ts):
     return A, mu, ev, evec
 
 
-def _copy_share(m, u, z, iu, iz, iters=30, pose=False):
+def _copy_share(m, u, z, iu, iz, iters=30, pose=False, mirror=False):
     """the share of vertices within COPY_TOL of the other's triangles - the least of both ways - with the triangles u
-    moved onto z: their principal axes matched (the four turns), then ICP. pose: (share, R, t), u moved by x R^T + t"""
+    moved onto z: their principal axes matched (the four turns), then ICP. pose: (share, R, t), u moved by x R^T + t.
+    mirror: u's image in the plane x = 0 instead"""
     P = m.topo.vpos
     Xu, Xz = P[np.unique(m.tv[u])], P[np.unique(m.tv[z])]
     Tu, Tz = P[m.tv[u]], P[m.tv[z]]
+    if mirror:
+        F = np.array([-1.0, 1.0, 1.0])
+        Xu, Tu, iu = Xu * F, Tu * F, (iu[0], iu[1] * F, iu[2], iu[3] * F[:, None])
     best, best_pose = 0.0, (np.eye(3), np.zeros(3))
     for sg in ((1, 1, 1), (1, -1, -1), (-1, 1, -1), (-1, -1, 1)):
         Rm = iz[3] @ np.diag(sg) @ iu[3].T
@@ -933,7 +954,7 @@ def _copy_share(m, u, z, iu, iz, iters=30, pose=False):
     return (best,) + best_pose if pose else best
 
 
-def merge_copies(m, lab, tol=FIT_TOL):
+def merge_copies(m, lab, tol=FIT_TOL, mirror=False):
     """
     Two free-form faces (no plane, cylinder, cone, torus or sphere holds either within tol) whose union is a copy of
     one free-form face elsewhere - as large (COPY_AREA), as spread (COPY_SPREAD), and moved onto it COPY_IN of either's
@@ -941,6 +962,8 @@ def merge_copies(m, lab, tol=FIT_TOL):
     into triangles. test17's slot ends, OpenSCAD hulls, one in two halves where the triangles turned 6 times finer
     (4 of its 5 alike); test14's two faces of 47 triangles, two halves of 21 and 28-30 each. The six, the synthetic
     parts: the unions that matched another face's size and spread, 0.84 of the vertices within at most.
+    mirror: its mirror image too (test17's slots: the blend on one side whole, the other in two), and one of the two,
+    COPY_SMALL of the union at most, on any surface (a quarter of a blend lies on a cylinder within tol)
     """
     a, b = m.ef[:, 0], m.ef[:, 1]
     P = m.topo.vpos
@@ -957,7 +980,7 @@ def merge_copies(m, lab, tol=FIT_TOL):
     bord = defaultdict(list)
     for k in np.nonzero(lab[a] != lab[b])[0].tolist():
         x, y = int(lab[a[k]]), int(lab[b[k]])
-        if x in fs and y in fs:
+        if (x in fs and y in fs) or (mirror and (x in fs or y in fs) and min(len(members[x]), len(members[y])) >= CRUMB_TRIS):
             bord[(min(x, y), max(x, y))].append(k)
     par = {}
 
@@ -970,13 +993,15 @@ def merge_copies(m, lab, tol=FIT_TOL):
             continue
         u = np.array(sorted(members[x] + members[y]))
         iu = _inertia(m, u)
+        if any(l not in fs and m.area[members[l]].sum() > COPY_SMALL * iu[0] for l in (x, y)):
+            continue
         for z in free:
             if z in (x, y):
                 continue
             iz = inv[z]
             if abs(iz[0] - iu[0]) > COPY_AREA * iu[0] or np.any(np.abs(iz[2] - iu[2]) > COPY_SPREAD * iu[2].max()):
                 continue
-            if _copy_share(m, u, np.array(members[z]), iu, iz) >= COPY_IN:
+            if any(_copy_share(m, u, np.array(members[z]), iu, iz, mirror=q) >= COPY_IN for q in ((False, True) if mirror else (False,))):
                 rx, ry = find(x), find(y)
                 par[max(rx, ry)] = min(rx, ry)
                 break
@@ -985,26 +1010,154 @@ def merge_copies(m, lab, tol=FIT_TOL):
     return np.array([find(int(x)) for x in lab.tolist()])
 
 
-def fused_faces(labels, sf, spline, areas):
+def _wall_but_an_end(m, ts, tol=FIT_TOL, end=WALL_END, off=WALL_OFF):
+    """
+    _surfaces() of the triangles ts less a few at an end - the worst vertex's, one after the other, WALL_END of the area
+    (end) at most - where a plane, cylinder or cone holds the rest within tol, and those within off; None otherwise.
+    test17's nine strips between two blends: cylinders within 6e-5, 7-12 microns off at the last row, where the wall
+    they end on is a polygon.
+    """
+    P, area = m.topo.vpos, float(m.area[ts].sum())
+    V, on = P[np.unique(m.tv[ts])], np.asarray(ts)
+    while len(on) >= HINT_TRIS:
+        s = _surfaces(m, on, scan=True)
+        r, f = min(s[:2], key=lambda x: x[0])
+        if r < tol:
+            return s if float(np.abs(f(V)).max()) <= off else None
+        at = np.unique(m.tv[on])
+        on = on[~(m.tv[on] == at[int(np.argmax(np.abs(f(P[at]))))]).any(axis=1)]
+        if m.area[on].sum() < (1.0 - end) * area:
+            return None
+    return None
+
+
+def fused_faces(labels, sf, spline, areas, told=None):
     """
     The faces the conversion fused: where whole faces of ours, two or more, make up one B-spline of it (sf: its face per
     triangle), all of them but the largest, which is what the hints leave. ⚠️ On the parts with their CAD none of those
     B-splines was one face of it, and ours nearly all were: test4's chamfer has a strip of 0.69 mm2 on each side, parted
-    from it where the first conversion had cut the strip, lost in it on the other.
+    from it where the first conversion had cut the strip, lost in it on the other. One that lost its border rows to
+    others (HINT_BITE) is one of them: test17's fifth slot, its strip in one B-spline with a blend short of a row - the largest too then.
+    told(l), a face with copies elsewhere (_repeated): the part of one that B-spline holds counts as well. test17's slot at
+    120 degrees: a B-spline over a blend, its floor and 42% of the other blend - neither hinted, a corner lost to the floor.
     """
-    on = defaultdict(list)
+    on, part = defaultdict(list), defaultdict(float)
     for l in np.unique(labels).tolist():
         ts = np.nonzero(labels == l)[0]
         q = sf[ts]
         p = int(np.bincount(q[q >= 0]).argmax()) if (q >= 0).any() else -1
         A = float(areas[ts].sum())
-        if p >= 0 and spline[p] and float(areas[ts[q == p]].sum()) >= HINT_COVER * A:
-            on[p].append((A, l))
+        there = float(areas[ts[q == p]].sum()) if p >= 0 and spline[p] else 0.0
+        if there >= HINT_BITE * A > 0.0:
+            on[p].append((there, l, there < HINT_COVER * A))
+        elif told is not None and len(ts) >= CRUMB_TRIS and told(l):
+            for p in np.unique(q[q >= 0]).tolist():
+                if spline[p]:
+                    part[p] += float(areas[ts[q == p]].sum())
     out = []
     for p, ls in on.items():
-        if len(ls) > 1 and sum(A for A, _ in ls) >= HINT_COVER * float(areas[sf == p].sum()):
-            out += [l for _, l in sorted(ls)[:-1]]
+        if len(ls) > 1 and sum(A for A, _, _ in ls) + part[p] >= HINT_COVER * float(areas[sf == p].sum()):
+            ls.sort()
+            out += [l for _, l, _ in ls[:-1]] + [l for _, l, short in ls[-1:] if short]
     return out
+
+
+def complete_copies(m, lab, tol=FIT_TOL):
+    """
+    A free-form face with a piece missing, where its copies are whole: the moves that carry the copies of a face onto
+    each other carry them on to the next place of the pattern as well, and the triangles found there are the face's,
+    whichever faces hold them - where one face lies whole inside, the main part of it. test17's slots stand 40 degrees
+    apart; the one at 160 opens on a large torus, and 22 triangles of its 98-triangle wall were the torus's, 10 a
+    cylinder's in the conversion, one a flat by itself.
+    """
+    P = m.topo.vpos
+    big = np.flatnonzero(np.bincount(lab) >= CRUMB_TRIS).tolist()
+    members = {l: np.flatnonzero(lab == l) for l in big}
+    free = [l for l, ts in members.items() if min(r for r, _ in _surfaces(m, ts)) >= tol
+            and _round_fit(m, ts, P[np.unique(m.tv[ts])]) >= tol]
+    inv = {l: _inertia(m, members[l]) for l in free}
+    alike = lambda i, j: abs(i[0] - j[0]) <= COPY_AREA * i[0] and not np.any(np.abs(i[2] - j[2]) > COPY_SPREAD * i[2].max())
+    # (the main part of a face: on a surface of its own as well, no copy of anything. Those tell which faces to look at
+    # at all - a pattern of free-form faces has every pair to match)
+    alone = [l for l in free if not any(z != l and alike(inv[z], inv[l]) for z in free)]
+    fams = []
+    for l in sorted(free, key=lambda l: -inv[l][0]) if alone else ():
+        if l in alone or not any(0.5 * inv[l][0] < inv[y][0] < inv[l][0] for y in alone):
+            continue
+        for fam in fams:
+            i, j = inv[fam[0][0]], inv[l]
+            if not alike(i, j):
+                continue
+            sh, Rm, t = _copy_share(m, members[fam[0][0]], members[l], i, j, pose=True)
+            if sh >= COPY_IN:
+                fam.append((l, Rm, t))
+                break
+        else:
+            fams.append([(l, np.eye(3), np.zeros(3))])
+    fams = [f for f in fams if len(f) > 1]
+    if not fams:
+        return lab
+    diag = float(np.linalg.norm(P.max(axis=0) - P.min(axis=0)))
+    out = lab.copy()
+    for fam in fams:
+        # (the move of each copy onto each other one, once: test22's 170 copies make 29,000)
+        Rs, ts = np.array([x[1] for x in fam]), np.array([x[2] for x in fam])
+        Rms = np.einsum("bij,akj->abik", Rs, Rs).reshape(-1, 3, 3)
+        tms = np.repeat(ts[None], len(fam), axis=0).reshape(-1, 3) - np.einsum("nij,nj->ni", Rms, np.repeat(ts, len(fam), axis=0))
+        _, k = np.unique(np.round(np.c_[Rms.reshape(-1, 9), tms / diag], 3), axis=0, return_index=True)
+        k = np.sort(k)
+        Rms, tms = Rms[k], tms[k]
+        at = [inv[l][1] for l, _, _ in fam]
+        for l, _, _ in fam:
+            A, mu = inv[l][0], inv[l][1]
+            T = P[m.tv[members[l]]]
+            rad = float(np.linalg.norm(T - mu, axis=2).max())
+            cs = Rms @ mu + tms
+            hit = np.zeros(len(cs), bool)
+            for y in alone:
+                hit |= np.linalg.norm(cs - inv[y][1], axis=1) < rad
+            for Rm, t, c in zip(Rms[hit], tms[hit], cs[hit]):
+                if min(float(np.linalg.norm(c - q)) for q in at) < 0.1 * rad:
+                    continue      # (a copy is there)
+                ys = [y for y in alone if 0.5 * A < inv[y][0] < A and np.linalg.norm(inv[y][1] - c) < rad]
+                if not ys:
+                    continue
+                Tm = T @ Rm.T + t
+                near = np.flatnonzero(np.linalg.norm(m.cent - c, axis=1) < 1.05 * rad)
+                V, k = np.unique(m.tv[near], return_inverse=True)
+                dv, _ = _closest_on_tris(P[V], Tm)
+                on = dv[k.reshape(-1, 3)].max(axis=1) < COPY_TOL
+                near = near[on]
+                if not len(near):
+                    continue
+                dc, _ = _closest_on_tris(m.cent[near], Tm)
+                G = near[dc < COPY_TOL]
+                if abs(float(m.area[G].sum()) - A) > COPY_AREA * A:
+                    continue
+                y = int(np.bincount(out[G]).argmax())
+                ty = np.flatnonzero(out == y)
+                if y in ys and float(m.area[ty[np.isin(ty, G)]].sum()) >= (1.0 - COPY_AREA) * float(m.area[ty].sum()):
+                    out[G] = y
+                    alone.remove(y)
+                    at.append(c)
+    return out
+
+
+def _repeated(m, lab):
+    """a function telling whether a face of lab (CRUMB_TRIS triangles or more) has a copy or a mirror image elsewhere in
+    lab: a face by itself, however smoothly it runs on into the ones beside"""
+    members = {l: np.flatnonzero(lab == l) for l in np.flatnonzero(np.bincount(lab) >= CRUMB_TRIS).tolist()}
+    inv, known = {l: _inertia(m, ts) for l, ts in members.items()}, {}
+
+    def told(l):
+        if l not in known:
+            i = inv.get(l)
+            known[l] = i is not None and any(
+                z != l and abs(j[0] - i[0]) <= COPY_AREA * i[0] and not np.any(np.abs(j[2] - i[2]) > COPY_SPREAD * i[2].max())
+                and any(_copy_share(m, members[l], members[z], i, j, mirror=q) >= COPY_IN for q in (False, True))
+                for z, j in inv.items())
+        return known[l]
+    return told
 
 
 def spline_unions(m, lab, sf, spline, tol=FIT_TOL):
@@ -1015,7 +1168,10 @@ def spline_unions(m, lab, sf, spline, tol=FIT_TOL):
     UNION_TOL) are the copy's, kept if the union moved onto them is a copy (COPY_IN). test17's nine sockets at the bore's
     floor, OpenSCAD hulls cut into 4-6 faces by size jumps of 2-3 degrees: one came as one B-spline, the others in
     4-12 faces, plane slivers and facets. Returns (labels, the copies' roots) - only the copies need a hint.
+    Not faces that have copies of their own (_repeated), two or more: five sockets of test17 read alike, a floor between
+    two blends each, are that, whatever B-spline the conversion laid over some of them.
     """
+    told = _repeated(m, lab)
     P = m.topo.vpos
     members = defaultdict(list)
     for i, l in enumerate(lab.tolist()):
@@ -1027,7 +1183,7 @@ def spline_unions(m, lab, sf, spline, tol=FIT_TOL):
     def free(l):
         if l not in free_c:
             ts = members[l]
-            free_c[l] = len(ts) < CRUMB_TRIS or min(r for r, _ in _surfaces(m, ts)) >= tol
+            free_c[l] = len(ts) < CRUMB_TRIS or (min(r for r, _ in _surfaces(m, ts)) >= tol and _wall_but_an_end(m, ts, tol) is None)
         return free_c[l]
     on = defaultdict(list)
     for l, ts in members.items():
@@ -1042,7 +1198,7 @@ def spline_unions(m, lab, sf, spline, tol=FIT_TOL):
             # (no crease between them - a crumb's own may turn: test17's socket, 5 triangles at 20-22 degrees)
             big = [l for l in ls if len(members[l]) >= CRUMB_TRIS]
             ks = np.nonzero(np.isin(lab[m.ef[:, 0]], big) & np.isin(lab[m.ef[:, 1]], big) & (lab[m.ef[:, 0]] != lab[m.ef[:, 1]]))[0]
-            if not m.sharp[ks].any():
+            if not m.sharp[ks].any() and sum(told(l) for l in big) < 2:
                 unions.append((sum(area[l] for l in ls), ls, u))
     par, copies = {}, set()
 
@@ -2856,6 +3012,228 @@ def extract(m):
     return lab, strong, weak, cut
 
 
+def give_back(m, old, lab, tris=BACK_TRIS):
+    """
+    A sliver of one or two triangles the learned borders leave as a face, back to the neighbour it was one face of in
+    old: nearly all of both (BACK_SHARE), bent less than BACK_BEND from it, BACK_FRAC of its area at most, BACK_THIN of
+    its length wide, BACK_HUG of its border along it. test17's slots: ten, on the strips and blends of their tops.
+    On the parts with their CAD: 29 moved, 15 mm of false contours less, 25 mm of true ones and one face of 4,900 lost
+    (any three triangles to the flattest neighbour: 40 faces of test12 lost)
+    """
+    old, lab = (np.unique(x, return_inverse=True)[1] for x in (old, lab))
+    n, area, was = np.bincount(lab), np.bincount(lab, m.area), np.bincount(old, m.area)
+    a, b = m.ef[:, 0], m.ef[:, 1]
+    P = m.topo.vpos
+    out = lab.copy()
+    for l in np.flatnonzero(n <= tris).tolist():
+        ts = np.flatnonzero(lab == l)
+        o = int(old[ts[0]])
+        T = P[m.tv[ts]]
+        long_ = float(np.linalg.norm(T - np.roll(T, 1, axis=1), axis=2).max())
+        if (old[ts] != o).any() or 2.0 * area[l] > BACK_THIN * long_ ** 2:
+            continue
+        ks = np.flatnonzero((lab[a] == l) != (lab[b] == l))
+        to = np.where(lab[a[ks]] == l, lab[b[ks]], lab[a[ks]])
+        L = np.linalg.norm(P[m.ev[ks, 0]] - P[m.ev[ks, 1]], axis=1)
+        for q in np.unique(to).tolist():
+            of = float(m.area[(lab == q) & (old == o)].sum())
+            if (n[q] > len(ts) and of >= BACK_SHARE * area[q] and of >= BACK_SHARE * (was[o] - area[l])
+                    and area[l] <= BACK_FRAC * area[q] and m.ang[ks[to == q]].min() < BACK_BEND
+                    and L[to == q].sum() >= BACK_HUG * L.sum()):
+                out[ts] = q
+    return out
+
+
+def drop_steps(m, lab):
+    """
+    A sliver of STEP_TRIS triangles at most, STEP_THIN of its length wide and STEP_FRAC of the area of the face it is
+    flattest with, goes to it when that leaves the border of the face on its other side without a step: the border runs
+    on, turning STEP_RUN degrees at most, past both ends of the sliver. test17's slots: the last row of the strip
+    between the two blends of a slot's bottom, 1.13 x 0.036 mm, four of five a face of their own. One more on the parts
+    with their CAD, one face of test12 lost.
+    """
+    P, (a, b) = m.topo.vpos, m.ef.T
+    L = np.linalg.norm(P[m.ev[:, 0]] - P[m.ev[:, 1]], axis=1)
+    n, area = np.bincount(lab), np.bincount(lab, m.area)
+    at = defaultdict(list)
+    for k in np.flatnonzero(lab[a] != lab[b]).tolist():
+        for v in m.ev[k].tolist():
+            at[v].append(k)
+    out = lab.copy()
+    for l in np.flatnonzero((n > 0) & (n <= STEP_TRIS)).tolist():
+        ks = np.flatnonzero((lab[a] == l) != (lab[b] == l))
+        to = np.where(lab[a[ks]] == l, lab[b[ks]], lab[a[ks]])
+        long_ = sorted((float(np.average(m.ang[ks[to == q]], weights=L[ks[to == q]])), q) for q in np.unique(to).tolist()
+                       if L[ks[to == q]].sum() >= BACK_HUG * L[ks].sum())
+        if len(long_) != 2 or long_[0][0] >= STEP_BEND:
+            continue
+        F, G = long_[0][1], long_[1][1]
+        side = ks[to == G]
+        e = float(L[side].sum())
+        if area[l] > STEP_THIN * e * e or area[l] > STEP_FRAC * area[F]:
+            continue
+        vs, c = np.unique(m.ev[side], return_counts=True)
+        ends = vs[c == 1].tolist()
+
+        def runs_on(v):
+            k0 = next(k for k in side.tolist() if v in m.ev[k])
+            d0 = P[v] - P[int(m.ev[k0].sum()) - v]
+            for k in at[v]:
+                pr = {int(lab[a[k]]), int(lab[b[k]])}
+                d1 = P[int(m.ev[k].sum()) - v] - P[v]
+                if G in pr and not pr & {l, F} and d0 @ d1 >= math.cos(math.radians(STEP_RUN)) * np.linalg.norm(d0) * np.linalg.norm(d1):
+                    return True
+            return False
+        if len(ends) == 2 and all(runs_on(v) for v in ends):
+            out[lab == l] = F
+    return out
+
+
+def pointed_ends(m, lab):
+    """
+    A face cut short of its point: its two sides run on, straight, to one corner past the short border it ends at, and
+    the few triangles between belong to the face beside. test17's sockets: the blends between a socket's wall and its
+    floor narrow to nothing at the bore, the floor's face had their last 2-6 triangles (a hull's flat facets, bent
+    alike from both).
+    The side on that face alone runs on along one mesh edge, the other along the border of a third face, both turning
+    POINT_RUN degrees at most, to where that border ends; the border they leave turned POINT_CAP or more; the point is
+    POINT_TIP degrees at most, POINT_TRIS triangles and POINT_FRAC of the face's area.
+    """
+    P, (a, b) = m.topo.vpos, m.ef.T
+    pair = lambda x, y: (min(x, y), max(x, y))
+    at, inner = defaultdict(set), defaultdict(dict)      # (two faces, vertex) -> the next along their border; vertex -> {vertex: edge} inside a face
+    round_ = defaultdict(set)                            # vertex -> the faces of the borders there
+    la, lb = lab[a], lab[b]
+    for k in np.flatnonzero(la != lb).tolist():
+        pr, (u, v) = pair(int(la[k]), int(lb[k])), m.ev[k].tolist()
+        at[pr, u].add(v)
+        at[pr, v].add(u)
+        round_[u].update(pr)
+        round_[v].update(pr)
+    for k in np.flatnonzero(la == lb).tolist():
+        u, v = m.ev[k].tolist()
+        if u in round_ and v in round_:
+            inner[u][v] = inner[v][u] = k
+    te = defaultdict(list)
+    for k, (x, y) in enumerate(m.ef.tolist()):
+        te[x].append(k)
+        te[y].append(k)
+
+    def turn(u, v, w):
+        d1, d2 = P[v] - P[u], P[w] - P[v]
+        c = float(d1 @ d2) / max(float(np.linalg.norm(d1) * np.linalg.norm(d2)), 1e-300)
+        return float(np.degrees(np.arccos(min(max(c, -1.0), 1.0))))
+
+    def run(pr, u, v, most):
+        """border pr on from the edge u-v to where it ends, None past `most` edges"""
+        out = [u, v]
+        while len(round_[out[-1]]) == 2 and len(out) <= most:
+            on = at[pr, out[-1]] - {out[-2]}
+            if len(on) != 1:
+                return None
+            out.append(next(iter(on)))
+        return out if len(round_[out[-1]]) > 2 else None
+
+    def ends(F, G, c, p, q):
+        """the triangles of G past the end of F that starts at c, its side coming from p, the border leaving to q"""
+        cap = run(pair(F, G), c, q, POINT_EDGES)
+        if cap is None:
+            return None
+        e = cap[-1]
+        for H in round_[e] - {F, G}:
+            back, on = at.get((pair(F, H), e), ()), at.get((pair(G, H), e), ())
+            if len(back) != 1 or len(on) != 1:
+                continue
+            side = run(pair(G, H), e, next(iter(on)), POINT_EDGES)
+            if side is None or turn(next(iter(back)), e, side[1]) > POINT_RUN:
+                continue
+            V = side[-1]
+            k0 = inner[c].get(V)
+            if (k0 is None or int(la[k0]) != G or turn(p, c, V) > POINT_RUN or 180.0 - turn(c, V, e) > POINT_TIP
+                    or any(turn(*side[i:i + 3]) > POINT_RUN for i in range(len(side) - 2))):
+                continue
+            # (what lies between: from the border left, not across c-V)
+            got, front = set(), [int(a[k] if la[k] == G else b[k]) for k in te_cap(F, G, cap)]
+            while front and len(got) <= POINT_TRIS:
+                t = front.pop()
+                if t in got:
+                    continue
+                got.add(t)
+                front += [x for k in te[t] if k != k0 for x in (int(a[k]), int(b[k])) if x != t and lab[x] == G]
+            if len(got) <= POINT_TRIS and m.area[list(got)].sum() <= POINT_FRAC * min(area[F], area[G]):
+                return sorted(got)
+        return None
+
+    def te_cap(F, G, cap):
+        """the mesh edges of the border path cap"""
+        on = {pair(u, v) for u, v in zip(cap, cap[1:])}
+        return [k for k in ks_of[pair(F, G)] if pair(*m.ev[k].tolist()) in on]
+
+    ks_of = defaultdict(list)
+    for k in np.flatnonzero(la != lb).tolist():
+        ks_of[pair(int(la[k]), int(lb[k]))].append(k)
+    area = defaultdict(float, enumerate(np.bincount(lab, m.area).tolist()))
+    out = lab.copy()
+    for (pr, c), nx in list(at.items()):
+        if len(nx) != 2 or len(round_[c]) != 2 or c not in inner:
+            continue
+        p, q = sorted(nx)
+        if turn(p, c, q) < POINT_CAP:
+            continue
+        for F, G in (pr, pr[::-1]):
+            for x, y in ((p, q), (q, p)):
+                ts = ends(F, G, c, x, y)
+                if ts:
+                    out[ts] = F
+    return out
+
+
+def strip_ends(m, lab):
+    """
+    The last two triangles of a cylinder's strip, a face of their own or hung by a short edge on the blend beside: back
+    to the strip. test17's slots: where a strip r 1.5 ends on the bore, a polygon, its last vertices are 15 microns off
+    the cylinder, and one side of each slot lost them while its mirror image had them.
+    A pair: NECK of its border at most with the rest of its own face - or bent NECK_BEND times as much from it, on
+    average along the border, as from the strip: at 5 of test17's slots the pair lay in the bore along half its border,
+    0.6 degrees from the strip and 6 from the bore, and the slot's corner came out with a step - NECK_HUG at least with a face of CRUMB_TRIS
+    triangles or more on a cylinder or cone within HINT_ROUND, NECK_HOST times as large at most, off which its vertices
+    are ROUND_OFF at most.
+    """
+    P, (a, b) = m.topo.vpos, m.ef.T
+    L = np.linalg.norm(P[m.ev[:, 0]] - P[m.ev[:, 1]], axis=1)
+    te = defaultdict(list)
+    for k, (x, y) in enumerate(m.ef.tolist()):
+        te[x].append(k)
+        te[y].append(k)
+    n, area, fits, out = np.bincount(lab), np.bincount(lab, m.area), {}, lab.copy()
+
+    def strip(q):
+        if q not in fits:
+            s = _surfaces(m, np.flatnonzero(lab == q), scan=True) if n[q] >= CRUMB_TRIS else ()
+            fits[q] = s[1][1] if len(s) > 1 and s[0][0] >= FIT_TOL and s[1][0] < HINT_ROUND else None
+        return fits[q]
+    for k in np.flatnonzero(lab[a] == lab[b]).tolist():
+        t, u = int(a[k]), int(b[k])
+        l = int(lab[t])
+        ks = [x for x in te[t] + te[u] if x != k]
+        to = [int(lab[a[x]] if a[x] not in (t, u) else lab[b[x]]) for x in ks]
+        if len(ks) != 4:
+            continue
+        own = [x for x, q in zip(ks, to) if q == l]
+        hung = L[own].sum() <= NECK * L[ks].sum()
+        for q in set(to) - {l}:
+            on = [x for x, o in zip(ks, to) if o == q]
+            if not hung and (m.ang[own] @ L[own]) / L[own].sum() < NECK_BEND * (m.ang[on] @ L[on]) / L[on].sum():
+                continue
+            if (L[[x for x, o in zip(ks, to) if o == q]].sum() < NECK_HUG * L[ks].sum()
+                    or area[q] > NECK_HOST * m.area[[t, u]].sum() or strip(q) is None):
+                continue
+            if float(strip(q)(P[np.unique(m.tv[[t, u]])]).max()) <= ROUND_OFF:
+                out[[t, u]] = q
+                break
+    return out
+
+
 def learned_faces(m, lab):
     """the faces again by what the borders of parts with their CAD beside them look like in a mesh (edge_model.py), which
     reads extract()'s among the rest; as they are without numba or the model's file"""
@@ -2867,7 +3245,13 @@ def learned_faces(m, lab):
         found = edge_model.faces(V, lab, R.MESH_ERR)
     except (ImportError, OSError):
         return lab
-    return lab if found is None else whole_walls(m, lab, found)
+    if found is None:
+        return lab
+    # (the points twice: a blend in two pieces is no copy of the whole one without its tip, and one made whole by its
+    # copies has its own tip to take)
+    new = pointed_ends(m, give_back(m, lab, whole_walls(m, lab, found)))
+    new = pointed_ends(m, complete_copies(m, merge_copies(m, new, mirror=True)))
+    return strip_ends(m, drop_steps(m, smooth_teeth(m, new)))
 
 
 def whole_walls(m, old, lab):
@@ -3364,6 +3748,26 @@ class Contours:
                     return k
             return "freeform"
 
+        told = _repeated(m, self.labels)      # (self.labels: spline_unions makes them one in lab)
+
+        def own_round(l, ts):
+            """⚠️ A B-SPLINE THAT IS OUR FACE, BUT A CYLINDER, TORUS OR SPHERE: test17's slots, copies of each other, came
+            some torus and some B-spline, their strips r 1.5 all B-splines but one. The round's hint where its vertices
+            tell it: a cylinder or cone within HINT_ROUND but for its ends, HINT_TURN degrees of turn (test9's walls of 6
+            facets, r 403-569, turn a few: cylinder and cone alike) and a copy elsewhere (test12's true B-splines lie on
+            a cylinder within 7e-5..9e-4) - else None"""
+            if len(ts) < CRUMB_TRIS or len(np.unique(m.tv[ts])) <= 7:
+                return None
+            s = _wall_but_an_end(m, ts, HINT_ROUND, ROUND_END, ROUND_OFF)
+            if s is None:
+                return round_hint(l, ts)
+            if s[0][0] < FIT_TOL or len(s) < 2 or not told(l):
+                return None
+            ax = np.asarray(s[1][1].prim.axis, float)
+            N = m.N[ts] - np.outer(m.N[ts] @ ax, ax)
+            N /= np.maximum(np.linalg.norm(N, axis=1), 1e-300)[:, None]
+            return auto_hint(l, ts, s) if float((N @ N.T).min()) <= math.cos(math.radians(HINT_TURN)) else None
+
         def pieces(sel):
             """the connected pieces of the triangles sel (across the mesh's edges)"""
             on = np.zeros(len(self.labels), bool); on[sel] = True
@@ -3409,6 +3813,17 @@ class Contours:
         for k in np.nonzero(lab[a_] != lab[b_])[0]:
             nbs[int(lab[a_[k]])].add(int(lab[b_[k]])); nbs[int(lab[b_[k]])].add(int(lab[a_[k]]))
 
+        on_step = np.bincount(sf[sf >= 0], self.areas[sf >= 0], len(stype))
+
+        def hosts(A):
+            """the conversion's faces a blend of area A takes nothing from"""
+            return np.flatnonzero(on_step > BITE_HOST * A)
+
+        def less_hosts(l, ts):
+            """ts less what lies on those faces - all of a face with copies: test17's blends of 207 triangles, eight
+            alike, one short of 24 the wall had taken - 6 of them came out a face of their own"""
+            return ts if told(l) else ts[~np.isin(sf[ts], hosts(float(self.areas[ts].sum())))]
+
         def round_hint(l, g):
             """⚠️ A WHOLE ROUND THE CONVERSION CUT: the face one torus or sphere holds within BAND_EXACT (its axis also
             from the faces around - _exact_round), as one hint with that surface for refit to start from. p25's rim
@@ -3439,12 +3854,26 @@ class Contours:
                 out.append(dict(type="freeform", label=f"contours face {l}", points=self.cents[ts].tolist(),
                                 areas=self.areas[ts].tolist(), max_dev=HINT_DEV))
                 continue
+            # ⚠️ A BLEND WITH ITS BORDER ROWS ON THE FACES BESIDE: test17's ten arches over the slots, B-splines whole but
+            # for 5-13 triangles the walls' cylinders took a tooth at a time - and the smooth curve through the teeth waved
+            # 0.2 mm off the rim. One free-form face, all of it, the conversion's own B-spline lying wholly in it.
+            # ⚠️ BUT WHAT A WALL FAR LARGER HAS (BITE_HOST): three triangles taken from its r 21.5 knob, a polygon of 47
+            # strips, and the knob came in two cylinders and 32 flats.
+            top = int(pf[share.argmax()])
+            if (len(ts) >= BITE_FACE and top >= 0 and spline[top] and HINT_BITE * A <= share.max() <= BITE_LEFT * A
+                    and share.max() >= HINT_COVER * float(self.areas[sf == top].sum())):
+                bites = [q for q in pf.tolist() if q >= 0 and q != top and float(self.areas[ts[sf[ts] == q]].sum()) < 0.5 * float(self.areas[sf == q].sum())]
+                if (int(np.isin(sf[ts], bites).sum()) >= BITE_TRIS and min(r for r, _ in _surfaces(m, ts, scan=True)[:2]) >= FIT_TOL
+                        and round_hint(l, ts) is None):
+                    g = less_hosts(l, ts)
+                    out.append(dict(type="freeform", label=f"contours face {l}", points=self.cents[g].tolist(),
+                                    areas=self.areas[g].tolist(), max_dev=HINT_DEV))
+                    continue
             # ⚠️ SLIVERS ARE A CUT TOO: test17's elbow, 16 mm2 one free-form face holds within 1.4e-3, came as a B-spline
             # over 96% of it, a 13-facet one and two loose triangles - past HINT_COVER, no hint, the slivers left. Flats
             # and B-splines of the conversion lying wholly in our face, beside the large B-spline. Only where no plane,
             # cylinder or cone holds ours: a cylinder 4e-3 off for a B-spline the conversion had right left four slivers of
             # 0.18 mm2 for two of 0.015 (test17)
-            top = int(pf[share.argmax()])
             slivers = [q for q, a_q in zip(pf.tolist(), share.tolist()) if top >= 0 and spline[top] and q >= 0 and q != top
                        and (spline[q] or stype[q] == "Plane") and a_q >= HINT_COVER * float(self.areas[sf == q].sum())]
             if share.max() >= HINT_COVER * A and not (slivers and min(x[0] for x in _surfaces(m, ts, scan=True)[:2]) >= FIT_TOL):
@@ -3463,6 +3892,11 @@ class Contours:
                     # cylinder pieces, +28 false circles)
                     if s[0][0] >= FIT_TOL and len(s) > 1 and s[1][0] < HINT_SPLINE and len(np.unique(m.tv[ts])) > 7:
                         out.append(auto_hint(l, ts, s))
+                        continue
+                # (or that round, short of triangles its copies have: test17's strips, one a cylinder with four of the blends')
+                h = own_round(l, ts) if p >= 0 and (spline[p] or (curved[p] and share.max() < BITE_LEFT * A and told(l))) else None
+                if h is not None:
+                    out.append(h)
                 continue
             s = _surfaces(m, ts, scan=True)
             kind = "plane" if s[0][0] < FIT_TOL else "auto" if len(s) > 1 and s[1][0] < FIT_TOL else None
@@ -3486,9 +3920,21 @@ class Contours:
                 # B-splines or planes, less the exact ones.
                 few = len(pf) < frag
                 flat_or_free = lambda p: p >= 0 and (spline[int(p)] or stype[int(p)] == "Plane")
-                keep = ts[~np.array([is_exact(int(p)) for p in sf[ts]])]
+                ex = np.array([is_exact(int(p)) for p in sf[ts]])
+                # (a few triangles of a face with copies happen to lie on a cylinder: test17's blend, less 6 of its 100,
+                # lost its corner as well, cut off by them - a flat by itself)
+                whole = told(l) and sum(a_p for p, a_p in zip(pf.tolist(), share.tolist()) if p >= 0 and curved[p]) < HINT_PART * A
+                keep = ts if whole else ts[~ex]
                 ps = [int(p) for p in np.unique(sf[keep])]
-                if few and not all(flat_or_free(p) for p in ps):
+                # ⚠️ AN ANALYTIC FACE THAT ONLY REACHES INTO OURS IS NOT A PIECE OF IT: most of it lies past our border,
+                # on a surface ours leaves. test17's blend under a rod, 18 triangles up to 0.04 mm off the cylinder
+                # above it, went half to that cylinder and half to a patch of 7.
+                reach = [(a_p, a_p < 0.5 * on_step[p]) for p, a_p in zip(pf.tolist(), share.tolist()) if p >= 0 and curved[p]]
+                if few and len(ts) >= CRUMB_TRIS and all(q for _, q in reach) and sum(a_p for a_p, _ in reach) >= HINT_PART * A:
+                    out.append(dict(type="freeform", label=f"contours face {l}", points=self.cents[ts].tolist(),
+                                    areas=self.areas[ts].tolist(), max_dev=HINT_DEV))
+                    continue
+                if few and not whole and not all(flat_or_free(p) for p in ps):
                     # ⚠️ ...LESS THOSE ANALYTIC PIECES, NOT THE WHOLE FACE, WHERE FLATS OF A FACET OR THREE ARE LEFT:
                     # test9's top rims (12-47 mm2) in B-splines and single-facet flats beside one cone or cylinder
                     # the vertices miss by 2.6e-3 - no hint, the flats left. With no such flat the analytic pieces
@@ -3501,7 +3947,9 @@ class Contours:
                     if len(np.unique(sf[g])) < 2:
                         continue
                     if len(g) >= min_tris:
-                        out.append(dict(type=kind_of(g), label=f"contours face {l}", points=self.cents[g].tolist(), areas=self.areas[g].tolist(), max_dev=HINT_DEV))
+                        # (a face with copies is what they are: test17's five bridges, a torus within 7e-3 on two of them)
+                        kind = kind_of(g)
+                        out.append(dict(type="freeform" if kind in ("torus", "sphere") and told(l) else kind, label=f"contours face {l}", points=self.cents[g].tolist(), areas=self.areas[g].tolist(), max_dev=HINT_DEV))
                     elif coarse_exact(g, FIT_TOL):
                         # ⚠️ ...AND A FEW COARSE FLATS ONE CYLINDER OR CONE HOLDS: test9's top rim, five single-
                         # triangle flats (7 vertices on a cone within 2.1e-3) an exact cylinder parted from its
@@ -3511,8 +3959,7 @@ class Contours:
             out.append(auto_hint(l, ts, s) if kind == "auto" else
                        dict(type=kind, label=f"contours face {l}", points=self.cents[ts].tolist(), areas=self.areas[ts].tolist(), max_dev=HINT_DEV))
         hinted = {tuple(q) for h in out for q in h["points"]}
-        # (self.labels: spline_unions has made them one in lab)
-        for l in fused_faces(self.labels, sf, spline, self.areas):
+        for l in fused_faces(self.labels, sf, spline, self.areas, told):
             ts = np.nonzero(self.labels == l)[0]
             if len(ts) < min_tris or any(tuple(q) in hinted for q in self.cents[ts].tolist()):
                 continue
@@ -3521,6 +3968,13 @@ class Contours:
                 out.append(dict(type="plane", label=f"contours face {l}", points=self.cents[ts].tolist(), areas=self.areas[ts].tolist(), max_dev=HINT_DEV))
             elif len(s) > 1 and s[1][0] < FIT_TOL:
                 out.append(auto_hint(l, ts, s))
+            else:
+                s = _wall_but_an_end(m, ts)
+                if s is not None and s[0][0] >= FIT_TOL:
+                    out.append(auto_hint(l, ts, s))
+                elif s is None and told(l):
+                    ts = less_hosts(l, ts)
+                    out.append(dict(type="freeform", label=f"contours face {l}", points=self.cents[ts].tolist(), areas=self.areas[ts].tolist(), max_dev=HINT_DEV))
         return out
 
 
@@ -3595,11 +4049,12 @@ CAD_DEFL = 0.002    # mm: the CAD's tessellation the triangles are measured agai
 CAD_OFF = 0.1       # mm: a triangle farther than this from the CAD: the two files disagree there, nothing to measure against
 
 
-def _in_file_order(face, pi, f, cost, out=2.5, step=1.2, bad=0.05):
+def _in_file_order(face, pi, f, cost, out=2.5, step=1.2, back=12.0, bad=0.05):
     """
     The CAD face of each triangle where the file goes through the CAD's faces one after the other (Fusion's do: 0 steps
-    back in four of the parts with their CAD): the cheapest way through the faces, never back, each triangle at the cost of
-    being on its own (out where it is not near it), a step to another face at the cost `step`. Along a tangent border the
+    back in four of the parts with their CAD): the cheapest way through the faces, each triangle at the cost of
+    being on its own (out where it is not near it), a step to another face at the cost `step`, `back` more where it goes
+    back (test20: the file and the CAD hold its bodies in another order). Along a tangent border the
     distances alone are a coin's toss, the runs are not. pi: triangles in the file's order, sorted, f their candidate
     faces, cost. None where over `bad` of the triangles end off every face near them: not such a file.
     """
@@ -3615,12 +4070,14 @@ def _in_file_order(face, pi, f, cost, out=2.5, step=1.2, bad=0.05):
             continue
         k = f[s:e]
         new = F[k].copy()
+        any_ = int(np.argmin(F))
         for q in range(e - s):
-            if k[q] == 0:
-                continue
-            j = int(np.argmin(F[:k[q]]))
-            if F[j] + step < new[q]:
-                new[q] = F[j] + step; came[s + q] = j
+            j = int(np.argmin(F[:k[q]])) if k[q] else any_
+            c = F[j] + step + (back if k[q] == 0 else 0.0)
+            if F[any_] + step + back < c:
+                j, c = any_, F[any_] + step + back
+            if c < new[q]:
+                new[q] = c; came[s + q] = j
         F[k] = new + cost[s:e] - out
     got = np.empty(n, dtype=int)
     k = int(np.argmin(F)); off = 0

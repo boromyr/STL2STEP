@@ -522,7 +522,14 @@ def _contours_pass(shape, results, after_a, args, seq, before, stem, out_path, f
     # on the second conversion's first Phase C, as a second refit.py process would)
     _set_state(HINTS=load_hints(hf), MESH_SAG=None, MESH_TURN=None)
     Log.banner("Conversion with them")
-    shape, results, after_a = _convert_all(None, args, seq, before, stem, False, first_a, keep=False)
+    again = None
+    if same and seq[0][0] == "A":
+        lt = seq[0][1] if seq[0][1] is not None and seq[0][1] > 0 else args.lin_tol
+        over = facets_over_borders(mesh, lt, not args.no_cad_edges)
+        if over:
+            Log.info(f"{over} facets of the first Phase A lie across the faces' borders: made again within them")
+            again = copy_shape(mesh)
+    shape, results, after_a = _convert_all(again, args, seq, before, stem, False, first_a if again is None else [], keep=False, hinted=again is not None)
     if shape is None:
         return shape, results, after_a
     n2 = count_sub(shape, TopAbs_FACE)
@@ -537,6 +544,9 @@ def _contours_pass(shape, results, after_a, args, seq, before, stem, out_path, f
     _save(first[0], out_path, args, before, first[2], first[1])  # (over the second one's, the report too)
     _save_hints(out_path, given)
     return first
+
+
+ARC_TURNS = 5  # times the arcs are made and saved, each without those that broke the file before
 
 
 def _unfold_slivers(part, args, tol: float):
@@ -563,6 +573,22 @@ def _unfold_slivers(part, args, tol: float):
     return part
 
 
+def _broken_faces(back) -> list:
+    """the faces of a file read back that make it invalid: those invalid themselves or, with none, those that go along
+    an edge the same way as the face across it. ⚠️ The reader turned round a hole of a 0.01 mm2 sphere of test19, 0.15 mm
+    long and 0.004 wide: every face valid, the shell not, and with no face to mend the whole conversion was thrown away"""
+    F = [td_Face(f) for f in explore(back, TopAbs_FACE)]
+    bad = [f for f in F if check_detail(f)]
+    if bad or is_valid(back):
+        return bad
+    edges, along = TopTools_IndexedMapOfShape(), {}
+    for i, f in enumerate(F):
+        for e in explore(f, TopAbs_EDGE):
+            if not bt_Degenerated(td_Edge(e)):
+                along.setdefault((edges.Add(e), e.Orientation() == TopAbs_FORWARD), set()).add(i)
+    return [F[i] for i in sorted({i for s in along.values() if len(s) > 1 for i in s})]
+
+
 def _arcs_saved(part, args, out_path, before, after_a, results):
     """
     The arcs on the part, and the file: the shape written, None if it can't be valid once read back.
@@ -578,25 +604,31 @@ def _arcs_saved(part, args, out_path, before, after_a, results):
     tol = _fit_tol(part, args)
     part = _unfold_slivers(part, args, tol)
     bad: List[np.ndarray] = []
-    for turn in range(4):
+    for turn in range(ARC_TURNS):
         out = _arcs(copy_shape(part), args, bad) if not args.no_arcs else part
         back = _save(out, out_path, args, before, after_a, results)
         if is_valid(back):
             return out
-        broken = [td_Face(f) for f in explore(back, TopAbs_FACE) if check_detail(td_Face(f))]
+        broken = _broken_faces(back)
         new = [face_vertices(f) for f in broken]
         n = 0
-        if turn < 3 and new:
-            part, n = _flat_slivers(part, new, tol)
-            # (one whose border was already left alone gains nothing from it)
+        if turn < ARC_TURNS - 1 and new:
+            # (one whose border was already left alone gains nothing from it: flat triangles, if it's narrow)
             had = cKDTree(np.vstack(bad)) if bad else None
-            new = [V for V in new if had is None or (had.query(V)[0] < 1e-5).mean() < 0.8] if not args.no_arcs else []
-        if turn == 3 or not (n or new):
+            again = [V for V in new if args.no_arcs or had is not None and (had.query(V)[0] < 1e-5).mean() >= 0.8]
+            part, n = _flat_slivers(part, new, tol, again)
+            new = [V for V in new if not any(V is A for A in again)]
+        if turn == ARC_TURNS - 1 or not (n or new):
             break
         bad += new
         Log.warn(f"{len(broken)} face{'s' if len(broken) != 1 else ''} not valid once written: "
                  + (f"{n} sliver{'s' if n != 1 else ''} flat triangles again, " if n else "")
                  + ("the file made again" if args.no_arcs else "the arcs made again without those on the border"))
+    # (every face right: only the shell isn't - open like its mesh, or a sliver's hole the wrong way round)
+    if (not any(check_detail(td_Face(f)) for f in explore(back, TopAbs_FACE)) and count_free_edges(back) <= count_free_edges(out)
+            and abs(shape_volume(back) - shape_volume(out)) <= 1e-3 * abs(shape_volume(out))):
+        Log.warn("the file's faces are all valid, its shell isn't: kept")
+        return out
     # (as they were in the part: the area of a broken face is no measure)
     was = _came_back(out, [face_vertices(f) for f in broken], tol)
     if was and all(f is not None and _thinner(f, tol) for f in was):
@@ -613,12 +645,12 @@ def _arcs_saved(part, args, out_path, before, after_a, results):
     return None
 
 
-def _convert_all(shape, args, seq, before, stem, only_a, first_a: List, keep: bool = False, arcs: bool = True):
+def _convert_all(shape, args, seq, before, stem, only_a, first_a: List, keep: bool = False, arcs: bool = True, hinted: bool = False):
     """
     The phases of `seq` (args.iterations times), the needles, the arcs. first_a: the first Phase A's
     (shape, before, after) - kept there when `keep` (a deep copy: the phases after it build on its faces), used
     instead of running it again when there (shape None). A sequence not opening with Phase A keeps the input instead.
-    arcs: False stops before them (see _arcs).
+    arcs: False stops before them (see _arcs). hinted: the first Phase A keeps to the borders of contours' hints.
     """
     if keep and seq[0][0] != "A":
         first_a[:] = [None, copy_shape(shape)]
@@ -639,7 +671,7 @@ def _convert_all(shape, args, seq, before, stem, only_a, first_a: List, keep: bo
                     shape, bef_a, after_a = first_a[0]
                     Log.info(f"Phase A{tag}: the first conversion's ({count_sub(shape, TopAbs_FACE):,} faces)")
                     continue
-                shape, bef_a, after_a = phase_a(shape, lt, args.ang_tol, validate=args.validate, title=titolo + tag, use_barrier=not args.no_cad_edges)
+                shape, bef_a, after_a = phase_a(shape, lt, args.ang_tol, validate=args.validate, title=titolo + tag, use_barrier=not args.no_cad_edges, hinted=hinted and n_a == 1)
                 # ⚠️ 'before' stays the FILE's count, not the first Phase A's:
                 # with Phase A not first in sequence (e.g. -b -c -a) otherwise the
                 # report would say "994 input faces" instead of 5,682.
